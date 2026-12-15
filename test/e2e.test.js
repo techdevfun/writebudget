@@ -284,7 +284,7 @@ function spawnRewriter(file, mode, sizeMb = 2, everyMs = 200) {
   });
 }
 
-test("watch --dir budget: fast one-shot rewrite is REVIEW, never PASS", async () => {
+test("watch --dir budget: fast one-shot rewrite is REVIEW or OVER, never PASS", async () => {
   const dir = mkdtempSync(join(tmpdir(), "wb-fast-"));
   const log = join(dir, "task.log");
   writeFileSync(log, Buffer.alloc(2 * 1024 * 1024, "x"));
@@ -302,10 +302,19 @@ test("watch --dir budget: fast one-shot rewrite is REVIEW, never PASS", async ()
       "--budget-mb",
       "5",
     ]);
-    assert.equal(json.verdict, "REVIEW", JSON.stringify(json));
+    // REVIEW when rewrites finish between polls (same-size mtime
+    // change, bytes not counted); OVER when polls catch truncation
+    // dips and the counted estimate itself exceeds the budget.
+    assert.ok(
+      json.verdict === "REVIEW" || json.verdict === "OVER",
+      JSON.stringify(json),
+    );
     assert.equal(status, 1);
-    assert.ok(json.uncountedSameSizeRewrites >= 1, JSON.stringify(json));
-    assert.match(json.reason, /not counted/);
+    assert.ok(
+      json.uncountedSameSizeRewrites >= 1 || json.truncations >= 1,
+      JSON.stringify(json),
+    );
+    if (json.verdict === "REVIEW") assert.match(json.reason, /not counted/);
   } finally {
     child.kill();
   }
@@ -384,10 +393,16 @@ test("watch --dir follows a symlinked log and catches its rewrites", async () =>
       "--budget-mb",
       "5",
     ]);
-    assert.equal(json.verdict, "REVIEW", JSON.stringify(json));
+    assert.ok(
+      json.verdict === "REVIEW" || json.verdict === "OVER",
+      JSON.stringify(json),
+    );
     assert.equal(status, 1);
     assert.ok(json.symlinksFollowed >= 1, JSON.stringify(json));
-    assert.ok(json.uncountedSameSizeRewrites >= 1, JSON.stringify(json));
+    assert.ok(
+      json.uncountedSameSizeRewrites >= 1 || json.truncations >= 1,
+      JSON.stringify(json),
+    );
   } finally {
     child.kill();
   }
