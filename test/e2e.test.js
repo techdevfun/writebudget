@@ -589,3 +589,63 @@ test("scan: extensionless symlink to a large .log is REVIEW", () => {
   assert.equal(file.logLike, true);
   assert.equal(file.overThreshold, true);
 });
+
+test("watch --dir: counted writes plus exposure over budget is REVIEW", async () => {
+  // One ambiguous growth event (4.5 MB log grows 100 B) plus a 4.5 MB
+  // file created in the same window, budget 5 MB. Exposure alone is
+  // under budget; the combined figure is not, so this must not PASS.
+  const dir = mkdtempSync(join(tmpdir(), "wb-combined-e2e-"));
+  const log = join(dir, "task.log");
+  writeFileSync(log, Buffer.alloc(Math.round(4.5 * 1024 * 1024) - 100, "x"));
+  const code = `
+    const fs = require("node:fs");
+    setTimeout(() => {
+      fs.writeFileSync(process.argv[1], Buffer.alloc(Math.round(4.5 * 1024 * 1024), "y"));
+      fs.appendFileSync(process.argv[2], "z".repeat(100));
+    }, 400);
+  `;
+  const child = spawn(
+    process.execPath,
+    ["-e", code, join(dir, "artefact.bin"), log],
+    { stdio: "ignore" },
+  );
+  try {
+    const { status, json } = runCliJson([
+      "watch",
+      "--dir",
+      dir,
+      "--seconds",
+      "1.5",
+      "--interval-ms",
+      "25",
+      "--budget-mb",
+      "5",
+    ]);
+    assert.equal(json.verdict, "REVIEW", JSON.stringify(json));
+    assert.equal(status, 1);
+    assert.ok(
+      json.combinedCountedPlusExposureBytes > 5 * 1024 * 1024,
+      JSON.stringify(json),
+    );
+    assert.match(json.reason, /combined/);
+    assert.doesNotMatch(json.reason, /worst-case|upper bound/i);
+  } finally {
+    child.kill();
+  }
+});
+
+test("scan: symlink chain and rotated names are REVIEW", () => {
+  const outside = mkdtempSync(join(tmpdir(), "wb-chain-e2e-out-"));
+  const dir = mkdtempSync(join(tmpdir(), "wb-chain-e2e-"));
+  writeFileSync(join(outside, "real.log"), Buffer.alloc(2 * 1024 * 1024, "x"));
+  symlinkSync(join(outside, "real.log"), join(dir, "link2"));
+  symlinkSync(join(dir, "link2"), join(dir, "current"));
+  writeFileSync(join(dir, "a.log.1"), Buffer.alloc(2 * 1024 * 1024, "x"));
+  const { status, json } = runCliJson(["scan", dir, "--threshold-mb", "0.01"]);
+  assert.equal(json.verdict, "REVIEW", JSON.stringify(json));
+  assert.equal(status, 1);
+  const chain = json.files.find((f) => f.path.endsWith("current"));
+  assert.equal(chain.logLike, true);
+  const rotated = json.files.find((f) => f.path.endsWith("a.log.1"));
+  assert.equal(rotated.logLike, true);
+});

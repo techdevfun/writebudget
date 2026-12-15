@@ -19,6 +19,7 @@ import {
   readdirSync,
   readFileSync,
   readlinkSync,
+  realpathSync,
   lstatSync,
   statSync,
   existsSync,
@@ -496,9 +497,11 @@ export interface DiffResult {
   ambiguousGrowthEvents: number;
   /** Net growth across ambiguous growth events (what was counted). */
   ambiguousGrowthBytes: number;
-  /** Sum of the file size at each ambiguous growth event: the
-   * worst-case bytes written for those events if every growth was a
-   * full rewrite. An upper bound, not a byte count. */
+  /** Sum of the file size at each ambiguous growth event: the bytes
+   * written for those events if every growth was exactly one full
+   * rewrite per observed poll transition. Not a byte count, and not
+   * a bound on faster rewrites: several rewrites between two polls
+   * collapse into the one observed transition. */
   ambiguousGrowthExposureBytes: number;
   created: number;
   deleted: number;
@@ -516,7 +519,7 @@ export interface DiffResult {
  *   but the event is ambiguous: a fast truncate-rewrite that grows by
  *   a few bytes leaves exactly this stat trace, and no same-size event
  *   fires. The file size at the event is tracked as exposure (the
- *   worst case if the growth was a full rewrite). With
+ *   bytes if the growth was one full rewrite per observed poll transition). With
  *   assumeRewriteOnMtime the full file size is counted instead of
  *   only the growth. Growth from empty is not ambiguous: the counted
  *   growth is the whole file either way.
@@ -622,10 +625,21 @@ export interface DirWatchResult {
   ambiguousGrowthEvents: number;
   /** Net growth across those events (what the estimate counted). */
   ambiguousGrowthBytes: number;
-  /** Sum of file sizes at those events: worst-case writes if every
-   * growth was a full rewrite. Counted at full size only with
-   * --assume-rewrite-on-mtime; otherwise it gates the verdict. */
+  /** Sum of file sizes at those events: writes if every growth was
+   * exactly one full rewrite per observed poll transition (faster
+   * rewrites collapse between polls; see limits). Counted at full
+   * size only with --assume-rewrite-on-mtime; otherwise it gates
+   * the verdict together with counted writes. */
   ambiguousGrowthExposureBytes: number;
+  /** Counted writes outside ambiguous growth plus exposure:
+   * estimatedWrittenBytes - ambiguousGrowthBytes +
+   * ambiguousGrowthExposureBytes. This combined figure, not
+   * exposure alone, is compared to the budget (or the 10 MB
+   * no-budget threshold): counted writes elsewhere in the window
+   * do not disappear because an ambiguous event also happened.
+   * With --assume-rewrite-on-mtime the estimate already counts
+   * exposure at full size, so this equals estimatedWrittenBytes. */
+  combinedCountedPlusExposureBytes: number;
   symlinksFollowed: number;
   symlinksSkipped: number;
   budgetBytes: number | null;
@@ -646,9 +660,28 @@ export const AMBIGUOUS_GROWTH_NO_BUDGET_BYTES = 10 * MB;
 const DIR_LIMITS = [
   "Directory estimate is a lower bound from polling size/mtime/inode. A fast truncate-rewrite can finish between polls (even at 50 ms) and leave only an mtime change; the dip itself is not guaranteed to be seen. Use a small --interval-ms, and process watch for exact bytes.",
   "Same-size rewrites are only counted as bytes with --assume-rewrite-on-mtime, because in-place edits look identical in stat data. Without that flag, any same-size rewrite makes the verdict REVIEW, never PASS, budget or not: the tool detected a rewrite it did not count.",
-  "Growth of a file that already has bytes is ambiguous: stat cannot distinguish an append from a truncate-rewrite that also grew (the #1641 shape). Only the growth is counted, but file size per event is tracked as exposure; exposure over the budget (or 10 MB with no budget) is REVIEW, never a clean PASS, so legit appends to large logs under small budgets also REVIEW. --assume-rewrite-on-mtime counts full file size instead and overcounts legit appends.",
+  "Growth of a file that already has bytes is ambiguous: stat cannot distinguish an append from a truncate-rewrite that also grew (the #1641 shape). Only the growth is counted, but file size per event is tracked as exposure; counted writes outside that growth plus exposure over the budget (or 10 MB with no budget) is REVIEW, never a clean PASS, so legit appends to large logs under small budgets also REVIEW. --assume-rewrite-on-mtime counts full file size instead and overcounts legit appends; it also overcounts a single rewrite caught mid-flight (a 2 MB log seen truncated to 1 MB, then regrown to 2 MB, counts 1 MB plus 2 MB = 3 MB for one 2 MB rewrite).",
+  "Exposure assumes at most one full rewrite per observed poll transition; it does not bound faster rewrites. Rewrites faster than the poll rate collapse into one observed event (in testing, a 120 KB log rewritten about 500 times per second, about 75 MB written, collapsed to 23 observed events and about 2.7 MB exposure at the default 50 ms poll and PASSed a 5 MB budget). A file created and deleted entirely between polls, or rewritten at the same size with its mtime preserved, can likewise leave no stat trace. Process watch is the exact-bytes path.",
   "File symlinks are followed and their targets counted. Directory symlinks are not followed and broken links cannot be counted; either one makes the verdict REVIEW, never a silent PASS.",
 ];
+
+/**
+ * Combined counted-plus-exposure figure for ambiguous growth.
+ * estimatedWrittenBytes already includes the counted net growth of
+ * ambiguous events, so that growth is subtracted before adding
+ * exposure, to avoid counting it twice. Comparing exposure alone
+ * to the limit would PASS a window where counted writes elsewhere
+ * plus exposure jointly exceed it.
+ */
+export function combinedCountedPlusExposure(
+  estimatedWrittenBytes: number,
+  ambiguousGrowthBytes: number,
+  ambiguousGrowthExposureBytes: number,
+): number {
+  return (
+    estimatedWrittenBytes - ambiguousGrowthBytes + ambiguousGrowthExposureBytes
+  );
+}
 
 export async function watchDir(
   dir: string,
@@ -673,6 +706,7 @@ export async function watchDir(
     ambiguousGrowthEvents: 0,
     ambiguousGrowthBytes: 0,
     ambiguousGrowthExposureBytes: 0,
+    combinedCountedPlusExposureBytes: 0,
     symlinksFollowed: 0,
     symlinksSkipped: 0,
     budgetBytes,
@@ -747,14 +781,25 @@ export async function watchDir(
   const ambiguousEvents = totals.ambiguousGrowthEvents;
   const ambiguousExposure = totals.ambiguousGrowthExposureBytes;
   // With the opt-in flag, ambiguous growth is already counted at full
-  // file size, so nothing about it is uncounted. Without it, exposure
-  // over the budget (or over the no-budget materiality threshold)
-  // means a clean PASS would claim the budget was respected when stat
-  // data cannot prove it: the growing truncate-rewrite hides exactly
-  // here, one branch over from the same-size case.
+  // file size, so nothing about it is uncounted. Without it, counted
+  // writes outside the ambiguous growth plus exposure over the
+  // budget (or over the no-budget materiality threshold) means a
+  // clean PASS would claim the budget was respected when stat data
+  // cannot prove it: the growing truncate-rewrite hides exactly
+  // here, one branch over from the same-size case, and counted
+  // writes elsewhere in the window count against the same budget.
+  const countedOutsideAmbiguous =
+    totals.estimatedWrittenBytes - totals.ambiguousGrowthBytes;
+  const combined = assume
+    ? totals.estimatedWrittenBytes
+    : combinedCountedPlusExposure(
+        totals.estimatedWrittenBytes,
+        totals.ambiguousGrowthBytes,
+        ambiguousExposure,
+      );
   const ambiguousLimit = budgetBytes ?? AMBIGUOUS_GROWTH_NO_BUDGET_BYTES;
   const ambiguousOver =
-    !assume && ambiguousEvents > 0 && ambiguousExposure > ambiguousLimit;
+    !assume && ambiguousEvents > 0 && combined > ambiguousLimit;
   const rewriteEvents =
     totals.truncations +
     totals.replacements +
@@ -775,6 +820,7 @@ export async function watchDir(
     ambiguousGrowthEvents: ambiguousEvents,
     ambiguousGrowthBytes: totals.ambiguousGrowthBytes,
     ambiguousGrowthExposureBytes: ambiguousExposure,
+    combinedCountedPlusExposureBytes: combined,
     symlinksFollowed,
     symlinksSkipped,
     hotFiles: [...totals.hotFiles.entries()]
@@ -788,7 +834,7 @@ export async function watchDir(
     result.reason =
       `estimated at least ${formatBytes(totals.estimatedWrittenBytes)} written in ${opts.seconds}s, over the ${formatBytes(budgetBytes)} budget (amplification ${amp.toFixed(1)}x)` +
       (!assume && ambiguousEvents > 0
-        ? `; plus ambiguous growth exposure up to ${formatBytes(ambiguousExposure)} if each growth was a full rewrite`
+        ? `; plus ambiguous growth exposure ${formatBytes(ambiguousExposure)} if each growth was one full rewrite per observed poll transition (combined counted plus exposure ${formatBytes(combined)})`
         : "");
   } else if (!complete) {
     result.verdict = "REVIEW";
@@ -819,8 +865,10 @@ export async function watchDir(
       clauses.push(
         `${ambiguousEvents} ambiguous growth event(s): existing files grew by ` +
           `${formatBytes(totals.ambiguousGrowthBytes)} in total, but stat data cannot ` +
-          "distinguish an append from a truncate-rewrite that also grew; if each " +
-          `growth was a full rewrite, writes could total up to ${formatBytes(ambiguousExposure)}, ` +
+          "distinguish an append from a truncate-rewrite that also grew; counted " +
+          `writes outside that growth were ${formatBytes(countedOutsideAmbiguous)} and ` +
+          `exposure is ${formatBytes(ambiguousExposure)} if each growth was one full ` +
+          `rewrite per observed poll transition, a combined ${formatBytes(combined)}, ` +
           (budgetBytes !== null
             ? `over the ${formatBytes(budgetBytes)} budget`
             : `over the ${formatBytes(AMBIGUOUS_GROWTH_NO_BUDGET_BYTES)} no-budget materiality threshold`),
@@ -840,12 +888,16 @@ export async function watchDir(
   } else {
     result.verdict = "PASS";
     // A PASS with material ambiguous exposure is qualified, not
-    // clean: name the exposure the budget/threshold still covers.
+    // clean: name the combined counted-plus-exposure figure the
+    // budget/threshold still covers. Material means exposure over
+    // 1 MB, or over a tenth of the limit, so a sub-1 MB exposure
+    // that nearly exhausts a small budget is not silently dropped.
+    const qualifierThreshold = Math.min(MB, ambiguousLimit / 10);
     const qualifier =
-      ambiguousEvents > 0 && ambiguousExposure > MB
+      ambiguousEvents > 0 && ambiguousExposure > qualifierThreshold
         ? assume
           ? `; ${ambiguousEvents} ambiguous growth event(s) counted at full file size (--assume-rewrite-on-mtime), exposure ${formatBytes(ambiguousExposure)}`
-          : `; note ${ambiguousEvents} ambiguous growth event(s) (append vs rewrite-plus-growth cannot be distinguished by stat) with worst-case exposure ${formatBytes(ambiguousExposure)}, inside the ${budgetBytes !== null ? `${formatBytes(budgetBytes)} budget` : `${formatBytes(AMBIGUOUS_GROWTH_NO_BUDGET_BYTES)} no-budget materiality threshold`}`
+          : `; note ${ambiguousEvents} ambiguous growth event(s) (append vs rewrite-plus-growth cannot be distinguished by stat): counted writes outside that growth ${formatBytes(countedOutsideAmbiguous)} plus exposure ${formatBytes(ambiguousExposure)} is a combined ${formatBytes(combined)}, inside the ${budgetBytes !== null ? `${formatBytes(budgetBytes)} budget` : `${formatBytes(AMBIGUOUS_GROWTH_NO_BUDGET_BYTES)} no-budget materiality threshold`}`
         : "";
     result.reason =
       (budgetBytes !== null
@@ -861,7 +913,10 @@ export async function watchDir(
 // ---------------------------------------------------------------------
 
 export const DEFAULT_SCAN_DIRS = [".gemini", ".claude", ".codex", ".cursor"];
-const LOG_LIKE = /(\.log|\.jsonl|\.ndjson|-wal|\.wal|\.txt)$/i;
+// Log-like names, including rotated forms: a.log.1, a.log.12,
+// b.jsonl.gz and a.log-20261215 all count, not only a.log itself.
+const LOG_LIKE =
+  /(\.log|\.jsonl|\.ndjson|-wal|\.wal|\.txt)(\.\d+|-\d{8})?(\.(gz|xz|zst|bz2))?$/i;
 export const MAX_SCAN_FILES = 200000;
 
 export interface ScanFile {
@@ -888,7 +943,7 @@ export interface ScanResult {
 
 const SCAN_LIMITS = [
   "Scan is a risk inventory: GB/hour is hypothetical (if the file were rewritten once per second). It does not prove any file is being rewritten. Use watch to measure.",
-  "File symlinks are followed and their targets counted (once per inode). Log-likeness is judged by the link name and the target name, so an extensionless link to a large .log still counts as a log. Directory symlinks are not followed and broken links cannot be counted; either one makes the verdict REVIEW, never a silent PASS.",
+  "File symlinks are followed and their targets counted (once per inode). Log-likeness is judged by the link name, the immediate target name and the resolved realpath name, so an extensionless link, or a chain of links, to a large .log still counts as a log; rotated names such as a.log.1 and b.jsonl.gz also count as log-like. Directory symlinks are not followed and broken links cannot be counted; either one makes the verdict REVIEW, never a silent PASS.",
 ];
 
 export function scanDirs(
@@ -956,6 +1011,7 @@ export function scanDirs(
         let fileStat = st;
         let viaSymlink = false;
         let targetName = "";
+        let resolvedName = "";
         if (st.isSymbolicLink()) {
           let target;
           try {
@@ -973,10 +1029,17 @@ export function scanDirs(
           try {
             // The target name is part of log-likeness: an
             // extensionless link (for example "current") to a large
-            // real.log is still a large log.
+            // real.log is still a large log. The resolved realpath
+            // name matters too: a chain current -> link2 -> real.log
+            // has no log-like name until the final target.
             targetName = basename(readlinkSync(full));
           } catch {
             targetName = "";
+          }
+          try {
+            resolvedName = basename(realpathSync(full));
+          } catch {
+            resolvedName = "";
           }
         } else if (st.isDirectory()) {
           stack.push(full);
@@ -995,7 +1058,8 @@ export function scanDirs(
         }
         const logLike =
           LOG_LIKE.test(entry) ||
-          (targetName !== "" && LOG_LIKE.test(targetName));
+          (targetName !== "" && LOG_LIKE.test(targetName)) ||
+          (resolvedName !== "" && LOG_LIKE.test(resolvedName));
         if (
           fileStat.size >= Math.min(thresholdBytes, MB) ||
           (logLike && fileStat.size >= thresholdBytes)

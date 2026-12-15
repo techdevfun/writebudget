@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   amplification,
+  combinedCountedPlusExposure,
   diffSnapshots,
   exitCodeFor,
   formatBytes,
@@ -22,6 +23,7 @@ import {
   appendFileSync,
   mkdirSync,
   symlinkSync,
+  renameSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -471,4 +473,181 @@ test("watchDir: ambiguous growth over 10 MB with no budget is REVIEW", async () 
   } finally {
     clearInterval(timer);
   }
+});
+
+test("combinedCountedPlusExposure: boundary equals limit, +1 exceeds", () => {
+  // Counted outside ambiguous growth 2.5 MB, counted growth 100 B,
+  // exposure 2.5 MB: combined is exactly the 5 MB budget, and
+  // "exceed" semantics mean equality does not gate.
+  const atBoundary = combinedCountedPlusExposure(2.5 * MB + 100, 100, 2.5 * MB);
+  assert.equal(atBoundary, 5 * MB);
+  assert.ok(!(atBoundary > 5 * MB));
+  assert.ok(
+    combinedCountedPlusExposure(2.5 * MB + 101, 100, 2.5 * MB) > 5 * MB,
+  );
+  // No-budget twin at the 10 MB threshold.
+  assert.equal(combinedCountedPlusExposure(5 * MB + 100, 100, 5 * MB), 10 * MB);
+  assert.ok(combinedCountedPlusExposure(5 * MB + 101, 100, 5 * MB) > 10 * MB);
+  // The counted growth is not double-counted: with no other writes,
+  // combined is the exposure alone.
+  assert.equal(combinedCountedPlusExposure(100, 100, 2 * MB), 2 * MB);
+});
+
+// One ambiguous growth event plus counted writes elsewhere in the
+// window. Exposure alone under the limit must not PASS when the
+// combined counted-plus-exposure figure exceeds it.
+async function combinedCase({ countedMb, logMb, budgetMb, renameIn }) {
+  const dir = mkdtempSync(join(tmpdir(), "wb-combined-"));
+  const outside = mkdtempSync(join(tmpdir(), "wb-combined-out-"));
+  const log = join(dir, "task.log");
+  writeFileSync(log, Buffer.alloc(Math.round(logMb * MB) - 100, "x"));
+  const countedFile = join(renameIn ? outside : dir, "artefact.bin");
+  if (renameIn) {
+    writeFileSync(countedFile, Buffer.alloc(Math.round(countedMb * MB), "y"));
+  }
+  const timer = setTimeout(() => {
+    if (renameIn) {
+      renameSync(countedFile, join(dir, "artefact.bin"));
+    } else {
+      writeFileSync(
+        join(dir, "artefact.bin"),
+        Buffer.alloc(Math.round(countedMb * MB), "y"),
+      );
+    }
+    appendFileSync(log, "z".repeat(100));
+  }, 150);
+  try {
+    return await watchDir(dir, {
+      seconds: 0.7,
+      intervalMs: 25,
+      budgetMb,
+    });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+test("watchDir: counted 4.5 MB + exposure 4.5 MB vs 5 MB budget is REVIEW", async () => {
+  const result = await combinedCase({
+    countedMb: 4.5,
+    logMb: 4.5,
+    budgetMb: 5,
+  });
+  assert.equal(result.verdict, "REVIEW", JSON.stringify(result));
+  assert.equal(result.ambiguousGrowthEvents, 1);
+  assert.ok(result.combinedCountedPlusExposureBytes > 5 * MB);
+  assert.match(result.reason, /counted writes outside that growth/);
+  assert.match(result.reason, /combined/);
+});
+
+test("watchDir: rename-in 9 MB + exposure 9 MB, no budget, is REVIEW", async () => {
+  const result = await combinedCase({
+    countedMb: 9,
+    logMb: 9,
+    renameIn: true,
+  });
+  assert.equal(result.verdict, "REVIEW", JSON.stringify(result));
+  assert.ok(result.combinedCountedPlusExposureBytes > 10 * MB);
+  assert.match(result.reason, /no-budget materiality threshold/);
+});
+
+test("watchDir: counted 4.9 MB + exposure 0.9 MB vs 5 MB budget is REVIEW", async () => {
+  const result = await combinedCase({
+    countedMb: 4.9,
+    logMb: 0.9,
+    budgetMb: 5,
+  });
+  assert.equal(result.verdict, "REVIEW", JSON.stringify(result));
+  assert.ok(result.ambiguousGrowthExposureBytes < MB);
+  assert.ok(result.combinedCountedPlusExposureBytes > 5 * MB);
+});
+
+test("watchDir: counted 2.5 MB + exposure 2.5 MB vs 5 MB budget PASSes", async () => {
+  const result = await combinedCase({
+    countedMb: 2.5,
+    logMb: 2.5,
+    budgetMb: 5,
+  });
+  assert.equal(result.verdict, "PASS", JSON.stringify(result));
+  assert.equal(result.combinedCountedPlusExposureBytes, 5 * MB);
+  assert.match(result.reason, /combined 5\.00 MB/);
+});
+
+test("watchDir: sub-1 MB exposure near budget still qualifies the PASS", async () => {
+  const result = await combinedCase({
+    countedMb: 4.0,
+    logMb: 0.9,
+    budgetMb: 5,
+  });
+  assert.equal(result.verdict, "PASS", JSON.stringify(result));
+  assert.ok(result.ambiguousGrowthExposureBytes < MB);
+  assert.match(result.reason, /note 1 ambiguous growth/);
+  assert.match(result.reason, /combined 4\.90 MB/);
+});
+
+test("watchDir limits disclose poll collapse and invisible shapes", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "wb-limits-"));
+  writeFileSync(join(dir, "a.log"), "x".repeat(100));
+  const result = await watchDir(dir, { seconds: 0.2, intervalMs: 50 });
+  const limits = result.limits.join("\n");
+  assert.match(limits, /at most one full rewrite per observed poll transition/);
+  assert.match(limits, /500 times per second/);
+  assert.match(limits, /created and deleted entirely between polls/);
+  assert.match(limits, /mtime preserved/);
+  assert.match(limits, /mid-flight/);
+  assert.doesNotMatch(limits, /upper bound|worst-case/i);
+});
+
+test("scanDirs: symlink chain to a large .log is REVIEW", () => {
+  const outside = mkdtempSync(join(tmpdir(), "wb-chain-out-"));
+  const dir = mkdtempSync(join(tmpdir(), "wb-chain-"));
+  writeFileSync(join(outside, "real.log"), Buffer.alloc(2 * MB, "x"));
+  symlinkSync(join(outside, "real.log"), join(dir, "link2"));
+  symlinkSync(join(dir, "link2"), join(dir, "current"));
+  const result = scanDirs([dir], {
+    thresholdMb: 0.01,
+    top: 20,
+    explicit: true,
+  });
+  assert.equal(result.verdict, "REVIEW", JSON.stringify(result));
+  const file = result.files.find((f) => f.path.endsWith("current"));
+  assert.equal(file.logLike, true);
+  assert.equal(file.overThreshold, true);
+});
+
+test("scanDirs: rotated log names are log-like", () => {
+  const dir = mkdtempSync(join(tmpdir(), "wb-rotated-"));
+  writeFileSync(join(dir, "a.log.1"), Buffer.alloc(2 * MB, "x"));
+  writeFileSync(join(dir, "b.jsonl.gz"), Buffer.alloc(2 * MB, "x"));
+  writeFileSync(join(dir, "c.log-20261215"), Buffer.alloc(2 * MB, "x"));
+  const result = scanDirs([dir], {
+    thresholdMb: 0.01,
+    top: 20,
+    explicit: true,
+  });
+  assert.equal(result.verdict, "REVIEW", JSON.stringify(result));
+  for (const name of ["a.log.1", "b.jsonl.gz", "c.log-20261215"]) {
+    const file = result.files.find((f) => f.path.endsWith(name));
+    assert.equal(file.logLike, true, name);
+    assert.equal(file.overThreshold, true, name);
+  }
+});
+
+test("diffSnapshots assume mode: mid-flight rewrite overcounts 1.5x (disclosed)", () => {
+  // One 2 MB rewrite caught mid-flight: seen truncated to 1 MB
+  // (counts 1 MB), then regrown to 2 MB (counts the full 2 MB).
+  // Total 3,145,728 B for one 2 MB rewrite. This overcount is the
+  // documented price of the opt-in mode; pin it so it cannot grow
+  // silently.
+  const s0 = new Map([["a.log", state(2 * MB, 1, 7)]]);
+  const s1 = new Map([["a.log", state(1 * MB, 2, 7)]]);
+  const s2 = new Map([["a.log", state(2 * MB, 3, 7)]]);
+  const first = diffSnapshots(s0, s1, true);
+  const second = diffSnapshots(s1, s2, true);
+  assert.equal(first.estimatedWrittenBytes, 1 * MB);
+  assert.equal(second.estimatedWrittenBytes, 2 * MB);
+  assert.equal(
+    first.estimatedWrittenBytes + second.estimatedWrittenBytes,
+    3145728,
+  );
 });
