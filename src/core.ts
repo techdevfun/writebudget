@@ -15,7 +15,13 @@
  *   never a claim that a file is being rewritten.
  * - Anything that cannot be measured is UNKNOWN or REVIEW, never PASS.
  */
-import { readdirSync, readFileSync, lstatSync, existsSync } from "node:fs";
+import {
+  readdirSync,
+  readFileSync,
+  lstatSync,
+  statSync,
+  existsSync,
+} from "node:fs";
 import { join } from "node:path";
 import { homedir } from "node:os";
 
@@ -94,16 +100,26 @@ export type ProcReadResult =
       detail: string;
     };
 
+export type ProcReadErrorReason = "not-found" | "permission" | "error";
+
+/** Map a filesystem error code from reading /proc/<pid>/io to a reason. */
+export function procReadErrorReason(code: string): ProcReadErrorReason {
+  if (code === "ENOENT" || code === "ESRCH") return "not-found";
+  if (code === "EACCES" || code === "EPERM") return "permission";
+  return "error";
+}
+
 export function readProcIo(pid: number, procRoot = "/proc"): ProcReadResult {
   let text: string;
   try {
     text = readFileSync(join(procRoot, String(pid), "io"), "utf8");
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code ?? "error";
-    if (code === "ENOENT" || code === "ESRCH") {
+    const reason = procReadErrorReason(code);
+    if (reason === "not-found") {
       return { ok: false, reason: "not-found", detail: `pid ${pid} not found` };
     }
-    if (code === "EACCES" || code === "EPERM") {
+    if (reason === "permission") {
       return {
         ok: false,
         reason: "permission",
@@ -206,7 +222,7 @@ export interface ProcessWatchResult {
 
 const PROCESS_LIMITS = [
   "write_bytes counts bytes sent to the storage layer, not NAND writes; SSD wear is an inference.",
-  "Buffered writes reach write_bytes only at writeback, and writes to tmpfs never do; a short window can undercount. Logical bytes (wchar) are reported alongside, and a budget verdict is REVIEW, not PASS, when logical writes exceed the budget but write_bytes does not.",
+  "Buffered writes reach write_bytes only at writeback, and writes to tmpfs never do; a short window can undercount. Logical bytes (wchar) are reported alongside. The verdict is REVIEW, not PASS, when logical writes exceed the budget but write_bytes does not, and also with no budget when logical writes materially exceed write_bytes (over 1 MB more and more than double), because a clean PASS would hide writes this tool cannot place.",
   "Only the watched pids are measured; child processes spawned later are not included unless matched.",
 ];
 
@@ -344,10 +360,17 @@ export async function watchProcesses(
     result.verdict = "REVIEW";
     result.reason =
       "a watched process exited before the window ended; bytes flushed after the last sample may be missed, so this is not a clean PASS";
+  } else if (
+    budgetBytes === null &&
+    totalLogicalWriteBytes - totalWrittenBytes > MB &&
+    totalLogicalWriteBytes > 2 * totalWrittenBytes
+  ) {
+    result.verdict = "REVIEW";
+    result.reason = `logical writes were ${formatBytes(totalLogicalWriteBytes)} but only ${formatBytes(totalWrittenBytes)} reached the storage layer in ${observedSeconds.toFixed(1)}s; the rest may be buffered, on tmpfs, or not disk writes at all, so this is not a clean PASS (set --budget-mb or watch longer to judge it)`;
   } else if (budgetBytes !== null) {
-    result.reason = `wrote ${formatBytes(totalWrittenBytes)} in ${observedSeconds.toFixed(1)}s, inside the ${formatBytes(budgetBytes)} budget`;
+    result.reason = `wrote ${formatBytes(totalWrittenBytes)} to the storage layer in ${observedSeconds.toFixed(1)}s, inside the ${formatBytes(budgetBytes)} budget (logical writes ${formatBytes(totalLogicalWriteBytes)})`;
   } else {
-    result.reason = `wrote ${formatBytes(totalWrittenBytes)} in ${observedSeconds.toFixed(1)}s (no budget set)`;
+    result.reason = `wrote ${formatBytes(totalWrittenBytes)} to the storage layer in ${observedSeconds.toFixed(1)}s (logical writes ${formatBytes(totalLogicalWriteBytes)}; no budget set)`;
   }
   return result;
 }
@@ -360,12 +383,17 @@ export interface FileState {
   size: number;
   mtimeMs: number;
   ino: number;
+  dev?: number;
 }
 
 export interface Snapshot {
   files: Map<string, FileState>;
   unreadable: number;
   capped: boolean;
+  /** File symlinks whose target was counted. */
+  symlinksFollowed: number;
+  /** Directory or broken symlinks that were not followed. */
+  symlinksSkipped: number;
 }
 
 export const MAX_INVENTORY_FILES = 10000;
@@ -375,8 +403,31 @@ export function snapshotDir(
   maxFiles = MAX_INVENTORY_FILES,
 ): Snapshot {
   const files = new Map<string, FileState>();
+  const seenInodes = new Set<string>();
   let unreadable = 0;
   let capped = false;
+  let symlinksFollowed = 0;
+  let symlinksSkipped = 0;
+  const addFile = (
+    full: string,
+    st: { size: number; mtimeMs: number; ino: number; dev: number },
+  ): void => {
+    // The same inode reached through two paths (a file plus a symlink
+    // to it, or two symlinks) is one file; count it once.
+    const key = `${st.dev}:${st.ino}`;
+    if (seenInodes.has(key)) return;
+    if (files.size >= maxFiles) {
+      capped = true;
+      return;
+    }
+    seenInodes.add(key);
+    files.set(full, {
+      size: st.size,
+      mtimeMs: st.mtimeMs,
+      ino: st.ino,
+      dev: st.dev,
+    });
+  };
   const stack: string[] = [dir];
   while (stack.length > 0) {
     const current = stack.pop();
@@ -397,19 +448,35 @@ export function snapshotDir(
         unreadable += 1;
         continue;
       }
-      if (st.isDirectory()) {
-        stack.push(full);
-      } else if (st.isFile()) {
-        if (files.size >= maxFiles) {
-          capped = true;
+      if (st.isSymbolicLink()) {
+        // Follow file symlinks and count the target: agent log trees
+        // are commonly symlinked, and skipping them silently would
+        // PASS a directory whose real log lives elsewhere. Directory
+        // symlinks are not followed (cycle risk) and broken links
+        // cannot be counted; both are reported and degrade the
+        // verdict to REVIEW instead of passing silently.
+        let target;
+        try {
+          target = statSync(full);
+        } catch {
+          symlinksSkipped += 1;
           continue;
         }
-        files.set(full, { size: st.size, mtimeMs: st.mtimeMs, ino: st.ino });
+        if (target.isFile()) {
+          symlinksFollowed += 1;
+          addFile(full, target);
+        } else {
+          symlinksSkipped += 1;
+        }
+      } else if (st.isDirectory()) {
+        stack.push(full);
+      } else if (st.isFile()) {
+        addFile(full, st);
       }
-      // Symlinks and special files are not followed or counted.
+      // Special files (sockets, fifos, devices) carry no log bytes.
     }
   }
-  return { files, unreadable, capped };
+  return { files, unreadable, capped, symlinksFollowed, symlinksSkipped };
 }
 
 export interface DiffResult {
@@ -418,6 +485,9 @@ export interface DiffResult {
   truncations: number;
   replacements: number;
   sameSizeRewrites: number;
+  /** Sum of file sizes at same-size rewrite events (exposure, not a
+   * byte count: a one-byte edit and a full rewrite look the same). */
+  sameSizeRewriteFileBytes: number;
   created: number;
   deleted: number;
   hotFiles: Map<string, number>;
@@ -446,6 +516,7 @@ export function diffSnapshots(
     truncations: 0,
     replacements: 0,
     sameSizeRewrites: 0,
+    sameSizeRewriteFileBytes: 0,
     created: 0,
     deleted: 0,
     hotFiles: new Map(),
@@ -474,6 +545,7 @@ export function diffSnapshots(
       addWritten(path, now.size - before.size);
     } else if (now.mtimeMs !== before.mtimeMs) {
       out.sameSizeRewrites += 1;
+      out.sameSizeRewriteFileBytes += now.size;
       if (assumeRewriteOnMtime) addWritten(path, now.size);
     }
   }
@@ -491,6 +563,7 @@ export interface DirWatchOptions {
   intervalMs: number;
   budgetMb?: number;
   assumeRewriteOnMtime?: boolean;
+  maxInventoryFiles?: number;
 }
 
 export interface DirWatchResult {
@@ -506,6 +579,12 @@ export interface DirWatchResult {
   truncations: number;
   replacements: number;
   sameSizeRewrites: number;
+  /** Same-size rewrites whose bytes were not counted (no opt-in). */
+  uncountedSameSizeRewrites: number;
+  /** Sum of file sizes at those events: exposure, not a byte count. */
+  uncountedSameSizeFileBytes: number;
+  symlinksFollowed: number;
+  symlinksSkipped: number;
   budgetBytes: number | null;
   hotFiles: { path: string; estimatedWrittenBytes: number }[];
   complete: boolean;
@@ -513,8 +592,9 @@ export interface DirWatchResult {
 }
 
 const DIR_LIMITS = [
-  "Directory estimate is a lower bound from polling size/mtime/inode; a truncation dip missed between polls undercounts. Use a small --interval-ms, and process watch for exact bytes.",
-  "Same-size rewrites are only counted with --assume-rewrite-on-mtime, because in-place edits look identical in stat data.",
+  "Directory estimate is a lower bound from polling size/mtime/inode. A fast truncate-rewrite can finish between polls (even at 50 ms) and leave only an mtime change; the dip itself is not guaranteed to be seen. Use a small --interval-ms, and process watch for exact bytes.",
+  "Same-size rewrites are only counted as bytes with --assume-rewrite-on-mtime, because in-place edits look identical in stat data. Without that flag, any same-size rewrite makes the verdict REVIEW, never PASS, budget or not: the tool detected a rewrite it did not count.",
+  "File symlinks are followed and their targets counted. Directory symlinks are not followed and broken links cannot be counted; either one makes the verdict REVIEW, never a silent PASS.",
 ];
 
 export async function watchDir(
@@ -535,6 +615,10 @@ export async function watchDir(
     truncations: 0,
     replacements: 0,
     sameSizeRewrites: 0,
+    uncountedSameSizeRewrites: 0,
+    uncountedSameSizeFileBytes: 0,
+    symlinksFollowed: 0,
+    symlinksSkipped: 0,
     budgetBytes,
     hotFiles: [],
     complete: false,
@@ -543,15 +627,19 @@ export async function watchDir(
   if (!existsSync(dir)) {
     return { ...base, reason: `directory not found: ${dir}` };
   }
-  let prev = snapshotDir(dir);
+  const maxFiles = opts.maxInventoryFiles ?? MAX_INVENTORY_FILES;
+  let prev = snapshotDir(dir, maxFiles);
   let unreadable = prev.unreadable;
   let capped = prev.capped;
+  let symlinksFollowed = prev.symlinksFollowed;
+  let symlinksSkipped = prev.symlinksSkipped;
   const totals: DiffResult = {
     estimatedWrittenBytes: 0,
     netGrowthBytes: 0,
     truncations: 0,
     replacements: 0,
     sameSizeRewrites: 0,
+    sameSizeRewriteFileBytes: 0,
     created: 0,
     deleted: 0,
     hotFiles: new Map(),
@@ -562,10 +650,12 @@ export async function watchDir(
     const remaining = deadline - Date.now();
     if (remaining <= 0) break;
     await sleep(Math.min(opts.intervalMs, remaining));
-    const curr = snapshotDir(dir);
+    const curr = snapshotDir(dir, maxFiles);
     polls += 1;
     unreadable += curr.unreadable;
     capped = capped || curr.capped;
+    symlinksFollowed = Math.max(symlinksFollowed, curr.symlinksFollowed);
+    symlinksSkipped = Math.max(symlinksSkipped, curr.symlinksSkipped);
     const diff = diffSnapshots(
       prev.files,
       curr.files,
@@ -576,6 +666,7 @@ export async function watchDir(
     totals.truncations += diff.truncations;
     totals.replacements += diff.replacements;
     totals.sameSizeRewrites += diff.sameSizeRewrites;
+    totals.sameSizeRewriteFileBytes += diff.sameSizeRewriteFileBytes;
     for (const [path, bytes] of diff.hotFiles) {
       totals.hotFiles.set(path, (totals.hotFiles.get(path) ?? 0) + bytes);
     }
@@ -585,7 +676,12 @@ export async function watchDir(
     totals.estimatedWrittenBytes,
     totals.netGrowthBytes,
   );
-  const complete = !capped && unreadable === 0;
+  const complete = !capped && unreadable === 0 && symlinksSkipped === 0;
+  const assume = opts.assumeRewriteOnMtime ?? false;
+  const uncountedSameSizeRewrites = assume ? 0 : totals.sameSizeRewrites;
+  const uncountedSameSizeFileBytes = assume
+    ? 0
+    : totals.sameSizeRewriteFileBytes;
   const rewriteEvents =
     totals.truncations + totals.replacements + totals.sameSizeRewrites;
   const result: DirWatchResult = {
@@ -598,6 +694,10 @@ export async function watchDir(
     truncations: totals.truncations,
     replacements: totals.replacements,
     sameSizeRewrites: totals.sameSizeRewrites,
+    uncountedSameSizeRewrites,
+    uncountedSameSizeFileBytes,
+    symlinksFollowed,
+    symlinksSkipped,
     hotFiles: [...totals.hotFiles.entries()]
       .map(([path, bytes]) => ({ path, estimatedWrittenBytes: bytes }))
       .sort((a, b) => b.estimatedWrittenBytes - a.estimatedWrittenBytes)
@@ -610,8 +710,27 @@ export async function watchDir(
   } else if (!complete) {
     result.verdict = "REVIEW";
     result.reason = capped
-      ? `inventory capped at ${MAX_INVENTORY_FILES} files; the estimate covers only part of the directory`
-      : "some entries could not be read; the estimate may miss writes";
+      ? `inventory capped at ${maxFiles} files; the estimate covers only part of the directory`
+      : symlinksSkipped > 0
+        ? `${symlinksSkipped} symlink(s) were not followed (directory or broken links); writes behind them are not counted, so this is not a clean PASS`
+        : "some entries could not be read; the estimate may miss writes";
+  } else if (uncountedSameSizeRewrites > 0) {
+    // Detected rewrites whose bytes were not counted must never PASS,
+    // with or without a budget: a fast truncate-rewrite that finishes
+    // between polls looks exactly like this, and it is the failure
+    // this tool exists to catch.
+    result.verdict = "REVIEW";
+    result.reason =
+      `${uncountedSameSizeRewrites} same-size rewrite(s) detected but not counted ` +
+      `(files totalling ${formatBytes(uncountedSameSizeFileBytes)} at those events; ` +
+      "each could be anything from a one-byte edit to a full rewrite, so no byte " +
+      "count is claimed). Estimated at least " +
+      `${formatBytes(totals.estimatedWrittenBytes)} written` +
+      (budgetBytes !== null
+        ? ` against the ${formatBytes(budgetBytes)} budget`
+        : "") +
+      ". Re-run with --assume-rewrite-on-mtime to count each as a full " +
+      "rewrite, or use process watch for exact bytes";
   } else if (budgetBytes === null && rewriteEvents > 0) {
     result.verdict = "REVIEW";
     result.reason = `${rewriteEvents} rewrite event(s) detected (truncations ${totals.truncations}, replacements ${totals.replacements}, same-size rewrites ${totals.sameSizeRewrites}); estimated at least ${formatBytes(totals.estimatedWrittenBytes)} written for ${formatBytes(totals.netGrowthBytes)} net growth (amplification ${amp.toFixed(1)}x)`;
@@ -647,6 +766,8 @@ export interface ScanResult {
   dirsScanned: string[];
   dirsSkipped: string[];
   filesSeen: number;
+  symlinksFollowed: number;
+  symlinksSkipped: number;
   thresholdBytes: number;
   files: ScanFile[];
   complete: boolean;
@@ -655,13 +776,19 @@ export interface ScanResult {
 
 const SCAN_LIMITS = [
   "Scan is a risk inventory: GB/hour is hypothetical (if the file were rewritten once per second). It does not prove any file is being rewritten. Use watch to measure.",
-  "Symlinks are not followed.",
+  "File symlinks are followed and their targets counted (once per inode). Directory symlinks are not followed and broken links cannot be counted; either one makes the verdict REVIEW, never a silent PASS.",
 ];
 
 export function scanDirs(
   dirs: string[],
-  opts: { thresholdMb: number; top: number; explicit: boolean },
+  opts: {
+    thresholdMb: number;
+    top: number;
+    explicit: boolean;
+    maxFiles?: number;
+  },
 ): ScanResult {
+  const maxScanFiles = opts.maxFiles ?? MAX_SCAN_FILES;
   const thresholdBytes = opts.thresholdMb * MB;
   const dirsScanned: string[] = [];
   const dirsSkipped: string[] = [];
@@ -669,6 +796,9 @@ export function scanDirs(
   let filesSeen = 0;
   let capped = false;
   let unreadable = 0;
+  let symlinksFollowed = 0;
+  let symlinksSkipped = 0;
+  const seenInodes = new Set<string>();
 
   for (const dir of dirs) {
     if (!existsSync(dir)) {
@@ -679,6 +809,8 @@ export function scanDirs(
           dirsScanned,
           dirsSkipped,
           filesSeen,
+          symlinksFollowed,
+          symlinksSkipped,
           thresholdBytes,
           files: [],
           complete: false,
@@ -709,27 +841,49 @@ export function scanDirs(
           unreadable += 1;
           continue;
         }
-        if (st.isDirectory()) {
-          stack.push(full);
-        } else if (st.isFile()) {
-          filesSeen += 1;
-          if (filesSeen > MAX_SCAN_FILES) {
-            capped = true;
+        let fileStat = st;
+        let viaSymlink = false;
+        if (st.isSymbolicLink()) {
+          let target;
+          try {
+            target = statSync(full);
+          } catch {
+            symlinksSkipped += 1;
             continue;
           }
-          const logLike = LOG_LIKE.test(entry);
-          if (
-            st.size >= Math.min(thresholdBytes, MB) ||
-            (logLike && st.size >= thresholdBytes)
-          ) {
-            found.push({
-              path: full,
-              sizeBytes: st.size,
-              logLike,
-              hypotheticalGbPerHour: hypotheticalRewriteGbPerHour(st.size),
-              overThreshold: logLike && st.size > thresholdBytes,
-            });
+          if (!target.isFile()) {
+            symlinksSkipped += 1;
+            continue;
           }
+          viaSymlink = true;
+          fileStat = target;
+        } else if (st.isDirectory()) {
+          stack.push(full);
+          continue;
+        } else if (!st.isFile()) {
+          continue;
+        }
+        const inodeKey = `${fileStat.dev}:${fileStat.ino}`;
+        if (seenInodes.has(inodeKey)) continue;
+        seenInodes.add(inodeKey);
+        if (viaSymlink) symlinksFollowed += 1;
+        filesSeen += 1;
+        if (filesSeen > maxScanFiles) {
+          capped = true;
+          continue;
+        }
+        const logLike = LOG_LIKE.test(entry);
+        if (
+          fileStat.size >= Math.min(thresholdBytes, MB) ||
+          (logLike && fileStat.size >= thresholdBytes)
+        ) {
+          found.push({
+            path: full,
+            sizeBytes: fileStat.size,
+            logLike,
+            hypotheticalGbPerHour: hypotheticalRewriteGbPerHour(fileStat.size),
+            overThreshold: logLike && fileStat.size > thresholdBytes,
+          });
         }
       }
     }
@@ -737,7 +891,7 @@ export function scanDirs(
 
   found.sort((a, b) => b.sizeBytes - a.sizeBytes);
   const over = found.filter((f) => f.overThreshold);
-  const complete = !capped && unreadable === 0;
+  const complete = !capped && unreadable === 0 && symlinksSkipped === 0;
   let verdict: Verdict = "PASS";
   let reason = `no log-like file over ${formatBytes(thresholdBytes)} in ${dirsScanned.length} director${dirsScanned.length === 1 ? "y" : "ies"}`;
   if (dirsScanned.length === 0) {
@@ -754,8 +908,10 @@ export function scanDirs(
   } else if (!complete) {
     verdict = "REVIEW";
     reason = capped
-      ? `scan capped at ${MAX_SCAN_FILES} files; results are partial`
-      : "some entries could not be read; results may be partial";
+      ? `scan capped at ${maxScanFiles} files; results are partial`
+      : symlinksSkipped > 0
+        ? `${symlinksSkipped} symlink(s) were not followed (directory or broken links); logs behind them are not counted, so this is not a clean PASS`
+        : "some entries could not be read; results may be partial";
   }
   return {
     verdict,
@@ -763,6 +919,8 @@ export function scanDirs(
     dirsScanned,
     dirsSkipped,
     filesSeen,
+    symlinksFollowed,
+    symlinksSkipped,
     thresholdBytes,
     files: found.slice(0, opts.top),
     complete,

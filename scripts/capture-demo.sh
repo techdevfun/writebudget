@@ -12,7 +12,21 @@ rm -rf "$tmp"
 mkdir -p "$tmp/rewrite" "$tmp/append"
 : > "$out"
 run() {
-  echo "\$ node dist/cli.js $*" >> "$out"
+  # Quote each argument the way a user must type it, so every command
+  # shown in the transcript runs as printed (a --match pattern with a
+  # space needs its quotes).
+  printf '$ node dist/cli.js' >> "$out"
+  for arg in "$@"; do
+    case "$arg" in
+      *[!A-Za-z0-9_@%+=:,./-]*)
+        printf ' "%s"' "$(printf '%s' "$arg" | sed 's/["$`\\]/\\&/g')" >> "$out"
+        ;;
+      *)
+        printf ' %s' "$arg" >> "$out"
+        ;;
+    esac
+  done
+  printf '\n' >> "$out"
   node dist/cli.js "$@" >> "$out" 2>&1
   echo "exit: $?" >> "$out"
   echo "" >> "$out"

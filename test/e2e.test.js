@@ -1,7 +1,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import {
+  mkdtempSync,
+  writeFileSync,
+  rmSync,
+  symlinkSync,
+  existsSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -244,5 +250,180 @@ test(
     ]);
     assert.equal(status, 2);
     assert.equal(json.verdict, "UNKNOWN");
+  },
+);
+
+// Child-process rewriters: spawnSync in runCli blocks this process, so
+// the rewriting must happen in a child, exactly like a real agent.
+function spawnRewriter(file, mode, sizeMb = 2, everyMs = 200) {
+  const code = `
+    const fs = require("node:fs");
+    const file = process.argv[1];
+    const mode = process.argv[2];
+    const buf = Buffer.alloc(${sizeMb} * 1024 * 1024, "x");
+    setInterval(() => {
+      if (mode === "fast") {
+        fs.writeFileSync(file, buf);
+      } else {
+        const fd = fs.openSync(file, "r+");
+        fs.writeSync(fd, buf, 0, buf.length, 0);
+        fs.closeSync(fd);
+      }
+    }, ${everyMs});
+  `;
+  return spawn(process.execPath, ["-e", code, file, mode], {
+    stdio: "ignore",
+  });
+}
+
+test("watch --dir budget: fast one-shot rewrite is REVIEW, never PASS", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "wb-fast-"));
+  const log = join(dir, "task.log");
+  writeFileSync(log, Buffer.alloc(2 * 1024 * 1024, "x"));
+  const child = spawnRewriter(log, "fast");
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    const { status, json } = runCliJson([
+      "watch",
+      "--dir",
+      dir,
+      "--seconds",
+      "2",
+      "--interval-ms",
+      "50",
+      "--budget-mb",
+      "5",
+    ]);
+    assert.equal(json.verdict, "REVIEW", JSON.stringify(json));
+    assert.equal(status, 1);
+    assert.ok(json.uncountedSameSizeRewrites >= 1, JSON.stringify(json));
+    assert.match(json.reason, /not counted/);
+  } finally {
+    child.kill();
+  }
+});
+
+test("watch --dir budget: same-size in-place rewrite is REVIEW", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "wb-inplace-"));
+  const log = join(dir, "task.log");
+  writeFileSync(log, Buffer.alloc(2 * 1024 * 1024, "x"));
+  const child = spawnRewriter(log, "inplace");
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    const { status, json } = runCliJson([
+      "watch",
+      "--dir",
+      dir,
+      "--seconds",
+      "2",
+      "--interval-ms",
+      "50",
+      "--budget-mb",
+      "5",
+    ]);
+    assert.equal(json.verdict, "REVIEW", JSON.stringify(json));
+    assert.equal(status, 1);
+    assert.ok(json.uncountedSameSizeRewrites >= 1, JSON.stringify(json));
+  } finally {
+    child.kill();
+  }
+});
+
+test("watch --dir budget + assume-rewrite-on-mtime: fast rewrite is OVER", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "wb-fast-assume-"));
+  const log = join(dir, "task.log");
+  writeFileSync(log, Buffer.alloc(2 * 1024 * 1024, "x"));
+  const child = spawnRewriter(log, "fast");
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    const { status, json } = runCliJson([
+      "watch",
+      "--dir",
+      dir,
+      "--seconds",
+      "2",
+      "--interval-ms",
+      "50",
+      "--budget-mb",
+      "5",
+      "--assume-rewrite-on-mtime",
+    ]);
+    assert.equal(json.verdict, "OVER", JSON.stringify(json));
+    assert.equal(status, 1);
+    assert.ok(json.estimatedWrittenBytes > 5 * 1024 * 1024);
+  } finally {
+    child.kill();
+  }
+});
+
+test("watch --dir follows a symlinked log and catches its rewrites", async () => {
+  const outside = mkdtempSync(join(tmpdir(), "wb-outside-"));
+  const dir = mkdtempSync(join(tmpdir(), "wb-links-"));
+  const target = join(outside, "real.log");
+  writeFileSync(target, Buffer.alloc(2 * 1024 * 1024, "x"));
+  symlinkSync(target, join(dir, "task.log"));
+  const child = spawnRewriter(target, "fast");
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    const { status, json } = runCliJson([
+      "watch",
+      "--dir",
+      dir,
+      "--seconds",
+      "2",
+      "--interval-ms",
+      "50",
+      "--budget-mb",
+      "5",
+    ]);
+    assert.equal(json.verdict, "REVIEW", JSON.stringify(json));
+    assert.equal(status, 1);
+    assert.ok(json.symlinksFollowed >= 1, JSON.stringify(json));
+    assert.ok(json.uncountedSameSizeRewrites >= 1, JSON.stringify(json));
+  } finally {
+    child.kill();
+  }
+});
+
+test("scan counts a large log behind a file symlink", () => {
+  const outside = mkdtempSync(join(tmpdir(), "wb-outside-"));
+  const dir = mkdtempSync(join(tmpdir(), "wb-links-"));
+  writeFileSync(join(outside, "real.log"), Buffer.alloc(2 * 1024 * 1024, "x"));
+  symlinkSync(join(outside, "real.log"), join(dir, "task.log"));
+  const { status, json } = runCliJson(["scan", dir, "--threshold-mb", "1"]);
+  assert.equal(json.verdict, "REVIEW", JSON.stringify(json));
+  assert.equal(status, 1);
+  assert.equal(json.symlinksFollowed, 1);
+});
+
+test(
+  "watch --pid tmpfs writer without budget is REVIEW, not wrote-0 PASS (Linux)",
+  { skip: (!isLinux || !existsSync("/dev/shm")) && "needs Linux /dev/shm" },
+  async () => {
+    const file = join("/dev/shm", `wb-tmpfs-${process.pid}.bin`);
+    const writer = spawn(
+      process.execPath,
+      [join(ROOT, "examples", "writer.mjs"), file, "20", "8"],
+      { stdio: "ignore" },
+    );
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      const { status, json } = runCliJson([
+        "watch",
+        "--pid",
+        String(writer.pid),
+        "--seconds",
+        "1.5",
+        "--interval-ms",
+        "200",
+      ]);
+      assert.equal(json.verdict, "REVIEW", JSON.stringify(json));
+      assert.equal(status, 1);
+      assert.ok(json.totalLogicalWriteBytes > 5 * 1024 * 1024);
+      assert.match(json.reason, /logical writes were/);
+    } finally {
+      writer.kill();
+      rmSync(file, { force: true });
+    }
   },
 );

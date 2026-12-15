@@ -7,12 +7,16 @@ import {
   formatBytes,
   hypotheticalRewriteGbPerHour,
   parseProcIo,
+  procReadErrorReason,
+  readProcIo,
   scanDirs,
+  snapshotDir,
+  watchDir,
   watchProcesses,
   MB,
   GB,
 } from "../dist/core.js";
-import { mkdtempSync, writeFileSync, mkdirSync } from "node:fs";
+import { mkdtempSync, writeFileSync, mkdirSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -189,4 +193,165 @@ test("watchProcesses with a dead pid is UNKNOWN", async () => {
     intervalMs: 50,
   });
   assert.equal(result.verdict, "UNKNOWN");
+});
+
+test("procReadErrorReason maps permission and not-found codes", () => {
+  assert.equal(procReadErrorReason("EACCES"), "permission");
+  assert.equal(procReadErrorReason("EPERM"), "permission");
+  assert.equal(procReadErrorReason("ENOENT"), "not-found");
+  assert.equal(procReadErrorReason("ESRCH"), "not-found");
+  assert.equal(procReadErrorReason("EIO"), "error");
+});
+
+test("readProcIo on a fake proc root: unparsable and missing", () => {
+  const root = mkdtempSync(join(tmpdir(), "wb-proc-"));
+  mkdirSync(join(root, "4242"));
+  writeFileSync(join(root, "4242", "io"), "rchar: 1\n");
+  const bad = readProcIo(4242, root);
+  assert.equal(bad.ok, false);
+  assert.equal(bad.reason, "unparsable");
+  const missing = readProcIo(7777, root);
+  assert.equal(missing.ok, false);
+  assert.equal(missing.reason, "not-found");
+});
+
+function fakeProc(io) {
+  const root = mkdtempSync(join(tmpdir(), "wb-proc-"));
+  mkdirSync(join(root, "4242"));
+  writeFileSync(join(root, "4242", "cmdline"), "fake-writer\0");
+  const write = (v) =>
+    writeFileSync(
+      join(root, "4242", "io"),
+      `wchar: ${v.wchar}\nwrite_bytes: ${v.writeBytes}\ncancelled_write_bytes: 0\nread_bytes: 0\n`,
+    );
+  write(io);
+  return { root, write };
+}
+
+test("watchProcesses counter decrease is UNKNOWN (fake proc)", async () => {
+  const proc = fakeProc({ wchar: 10 * MB, writeBytes: 10 * MB });
+  setTimeout(() => proc.write({ wchar: 11 * MB, writeBytes: 1 * MB }), 120);
+  const result = await watchProcesses([4242], {
+    seconds: 0.5,
+    intervalMs: 50,
+    procRoot: proc.root,
+  });
+  assert.equal(result.verdict, "UNKNOWN");
+  assert.match(result.reason, /backwards/);
+});
+
+test("watchProcesses tmpfs-style logical writes, no budget, is REVIEW", async () => {
+  const proc = fakeProc({ wchar: 0, writeBytes: 0 });
+  setTimeout(() => proc.write({ wchar: 20 * MB, writeBytes: 0 }), 120);
+  const result = await watchProcesses([4242], {
+    seconds: 0.5,
+    intervalMs: 50,
+    procRoot: proc.root,
+  });
+  assert.equal(result.verdict, "REVIEW");
+  assert.equal(result.totalWrittenBytes, 0);
+  assert.match(result.reason, /logical writes were 20\.0 MB/);
+  assert.doesNotMatch(result.reason, /^wrote 0 B/);
+});
+
+test("watchProcesses small logical excess still PASSes, qualified", async () => {
+  const proc = fakeProc({ wchar: 0, writeBytes: 0 });
+  setTimeout(() => proc.write({ wchar: 100 * 1024, writeBytes: 0 }), 120);
+  const result = await watchProcesses([4242], {
+    seconds: 0.5,
+    intervalMs: 50,
+    procRoot: proc.root,
+  });
+  assert.equal(result.verdict, "PASS");
+  assert.match(result.reason, /logical writes 100 KB/);
+});
+
+test("diffSnapshots reports same-size rewrite file-size exposure", () => {
+  const prev = new Map([["a.log", state(2 * MB, 1, 7)]]);
+  const curr = new Map([["a.log", state(2 * MB, 2, 7)]]);
+  const diff = diffSnapshots(prev, curr, false);
+  assert.equal(diff.sameSizeRewrites, 1);
+  assert.equal(diff.sameSizeRewriteFileBytes, 2 * MB);
+  assert.equal(diff.estimatedWrittenBytes, 0);
+});
+
+test("snapshotDir follows file symlinks, dedupes inode, counts skipped", () => {
+  const outside = mkdtempSync(join(tmpdir(), "wb-outside-"));
+  const dir = mkdtempSync(join(tmpdir(), "wb-links-"));
+  writeFileSync(join(outside, "real.log"), "x".repeat(2 * MB));
+  writeFileSync(join(dir, "plain.log"), "y".repeat(100));
+  symlinkSync(join(outside, "real.log"), join(dir, "task.log"));
+  symlinkSync(join(dir, "plain.log"), join(dir, "alias.log"));
+  symlinkSync(outside, join(dir, "dir-link"));
+  symlinkSync(join(outside, "gone.log"), join(dir, "broken.log"));
+  const snap = snapshotDir(dir);
+  assert.equal(snap.symlinksFollowed, 2);
+  assert.equal(snap.symlinksSkipped, 2);
+  // real.log via link + plain.log once (alias deduped by inode).
+  assert.equal(snap.files.size, 2);
+  assert.equal(snap.files.get(join(dir, "task.log")).size, 2 * MB);
+});
+
+test("scanDirs counts a log behind a file symlink", () => {
+  const outside = mkdtempSync(join(tmpdir(), "wb-outside-"));
+  const dir = mkdtempSync(join(tmpdir(), "wb-links-"));
+  writeFileSync(join(outside, "real.log"), "x".repeat(2 * MB));
+  symlinkSync(join(outside, "real.log"), join(dir, "task.log"));
+  const result = scanDirs([dir], {
+    thresholdMb: 1,
+    top: 20,
+    explicit: true,
+  });
+  assert.equal(result.verdict, "REVIEW");
+  assert.equal(result.symlinksFollowed, 1);
+  assert.ok(result.files.some((f) => f.overThreshold));
+});
+
+test("scanDirs directory or broken symlink is REVIEW, never silent PASS", () => {
+  const outside = mkdtempSync(join(tmpdir(), "wb-outside-"));
+  const dir = mkdtempSync(join(tmpdir(), "wb-links-"));
+  writeFileSync(join(outside, "real.log"), "x".repeat(2 * MB));
+  symlinkSync(outside, join(dir, "dir-link"));
+  const result = scanDirs([dir], {
+    thresholdMb: 10,
+    top: 20,
+    explicit: true,
+  });
+  assert.equal(result.verdict, "REVIEW");
+  assert.equal(result.symlinksSkipped, 1);
+  assert.match(result.reason, /not followed/);
+});
+
+test("watchDir broken symlink is REVIEW", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "wb-links-"));
+  symlinkSync(join(dir, "gone.log"), join(dir, "broken.log"));
+  const result = await watchDir(dir, { seconds: 0.3, intervalMs: 50 });
+  assert.equal(result.verdict, "REVIEW");
+  assert.equal(result.symlinksSkipped, 1);
+  assert.equal(result.complete, false);
+});
+
+test("capped inventory: snapshot, watchDir and scan all degrade", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "wb-capped-"));
+  for (const name of ["a.log", "b.log", "c.log"]) {
+    writeFileSync(join(dir, name), "x".repeat(100));
+  }
+  const snap = snapshotDir(dir, 2);
+  assert.equal(snap.capped, true);
+  assert.equal(snap.files.size, 2);
+  const watched = await watchDir(dir, {
+    seconds: 0.3,
+    intervalMs: 50,
+    maxInventoryFiles: 2,
+  });
+  assert.equal(watched.verdict, "REVIEW");
+  assert.match(watched.reason, /capped at 2 files/);
+  const scanned = scanDirs([dir], {
+    thresholdMb: 10,
+    top: 20,
+    explicit: true,
+    maxFiles: 1,
+  });
+  assert.equal(scanned.verdict, "REVIEW");
+  assert.match(scanned.reason, /capped at 1 files/);
 });

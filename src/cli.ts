@@ -37,14 +37,17 @@ Usage:
   writebudget --help | --version
 
 Defaults: watch --seconds 10; process --interval-ms 500; dir
---interval-ms 50 (fast polling catches truncation dips); scan with no
+--interval-ms 50 (a fast truncate-rewrite can still finish between
+polls; detected same-size rewrites are REVIEW, never PASS); scan with no
 dir checks ~/.gemini, ~/.claude, ~/.codex, ~/.cursor (those present),
 --threshold-mb 10, --top 20.
 
 Verdicts: PASS inside budget / no rewrite events / no log over
-threshold. OVER budget exceeded. REVIEW rewrite events, incomplete
-measurement, or a log over threshold. UNKNOWN could not measure
-(never a silent PASS).
+threshold. OVER budget exceeded. REVIEW rewrite events (including
+same-size rewrites whose bytes were not counted, budget or not),
+logical writes far beyond write_bytes, unfollowed symlinks,
+incomplete measurement, or a log over threshold. UNKNOWN could not
+measure (never a silent PASS).
 
 Exit codes: 0 PASS, 1 OVER or REVIEW, 2 UNKNOWN, 64 usage error.
 Add --json to any command for machine-readable output.
@@ -195,6 +198,17 @@ async function runWatch(args: string[]): Promise<number> {
       console.log(
         `events: truncations ${result.truncations}, replacements ${result.replacements}, same-size rewrites ${result.sameSizeRewrites}`,
       );
+      if (result.uncountedSameSizeRewrites > 0) {
+        console.log(
+          `uncounted same-size rewrites: ${result.uncountedSameSizeRewrites} ` +
+            `(files totalling ${formatBytes(result.uncountedSameSizeFileBytes)} at those events; bytes not counted)`,
+        );
+      }
+      if (result.symlinksFollowed > 0 || result.symlinksSkipped > 0) {
+        console.log(
+          `symlinks: ${result.symlinksFollowed} file symlink(s) followed and counted, ${result.symlinksSkipped} not followed (directory or broken)`,
+        );
+      }
       if (result.budgetBytes !== null)
         console.log(`budget: ${formatBytes(result.budgetBytes)}`);
       for (const hot of result.hotFiles) {
@@ -306,6 +320,11 @@ function runScan(args: string[]): number {
     console.log(
       `writebudget scan (threshold ${formatBytes(result.thresholdBytes)}, ${result.filesSeen} files seen)`,
     );
+    if (result.symlinksFollowed > 0 || result.symlinksSkipped > 0) {
+      console.log(
+        `symlinks: ${result.symlinksFollowed} file symlink(s) followed and counted, ${result.symlinksSkipped} not followed (directory or broken)`,
+      );
+    }
     for (const dir of result.dirsScanned) console.log(`  scanned: ${dir}`);
     for (const dir of result.dirsSkipped)
       console.log(`  skipped (not present): ${dir}`);
