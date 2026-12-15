@@ -1,0 +1,54 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node-version: [20.x, 22.x]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Use Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - run: npm run lint
+        name: lint (eslint + prettier)
+      - run: npm test
+      - run: node scripts/preflight.js
+        name: preflight (ASCII-only public content scan)
+      - name: dogfood (scan fixture reviews, static dir passes, rewrite sim is caught)
+        run: |
+          node dist/cli.js scan examples/agent-logs --threshold-mb 0.01 || test $? -eq 1
+          node dist/cli.js scan examples/agent-logs --threshold-mb 10
+          mkdir -p /tmp/wb-ci-demo
+          node examples/rewrite-simulator.mjs /tmp/wb-ci-demo 6 2 &
+          sim_pid=$!
+          sleep 1
+          node dist/cli.js watch --dir /tmp/wb-ci-demo --seconds 3 --interval-ms 25 --budget-mb 3 || test $? -eq 1
+          kill $sim_pid || true
+          node dist/cli.js watch --pid $$ --seconds 1 --budget-mb 1000
+      - name: composite action smoke test (scan, clean threshold)
+        uses: ./
+        with:
+          mode: scan
+          path: examples/agent-logs
+          threshold-mb: "10"
+      - name: composite action smoke test (watch-dir, static)
+        uses: ./
+        with:
+          mode: watch-dir
+          path: examples/agent-logs
+          seconds: "1"
+      - name: secret scan (grep-based, high-confidence patterns only)
+        run: |
+          ! grep -rE -i --exclude-dir=node_modules --exclude-dir=.git --exclude=ci.yml -e 'ghp_[A-Za-z0-9]{20,}' -e 'github_pat_[A-Za-z0-9_]{20,}' -e 'AKIA[0-9A-Z]{16}' -e 'BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY' .

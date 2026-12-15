@@ -1,0 +1,56 @@
+# writebudget 0.1.0 - a write budget for coding agents
+# fixtures are synthetic simulators (examples/), labelled as such
+
+$ node dist/cli.js scan examples/agent-logs --threshold-mb 0.01
+writebudget scan (threshold 10.2 KB, 2 files seen)
+  scanned: examples/agent-logs
+  [REVIEW] 64.5 KB  examples/agent-logs/.gemini/antigravity-cli/brain/demo/.system_generated/tasks/task-107.log  (about 0.2 GB/hour if rewritten once per second, hypothetical)
+
+verdict: REVIEW - 1 log-like file(s) over 10.2 KB; largest is 64.5 KB, which would cost about 0.2 GB/hour if rewritten once per second (hypothetical)
+limit: Scan is a risk inventory: GB/hour is hypothetical (if the file were rewritten once per second). It does not prove any file is being rewritten. Use watch to measure.
+limit: Symlinks are not followed.
+exit: 1
+
+$ node dist/cli.js watch --dir demo-tmp/rewrite --seconds 3 --interval-ms 25 --budget-mb 5
+writebudget watch --dir demo-tmp/rewrite for 3s (poll every 25 ms)
+files tracked: 1 (119 polls)
+estimated written (lower bound): 12.0 MB
+net growth: 108 B
+amplification: 116515.5x written per net byte
+events: truncations 6, replacements 0, same-size rewrites 0
+budget: 5.00 MB
+  hot: demo-tmp/rewrite/task-107.log (at least 12.0 MB written)
+
+verdict: OVER - estimated at least 12.0 MB written in 3s, over the 5.00 MB budget (amplification 116515.5x)
+limit: Directory estimate is a lower bound from polling size/mtime/inode; a truncation dip missed between polls undercounts. Use a small --interval-ms, and process watch for exact bytes.
+limit: Same-size rewrites are only counted with --assume-rewrite-on-mtime, because in-place edits look identical in stat data.
+exit: 1
+
+$ node dist/cli.js watch --dir demo-tmp/append --seconds 2 --interval-ms 25
+writebudget watch --dir demo-tmp/append for 2s (poll every 25 ms)
+files tracked: 1 (80 polls)
+estimated written (lower bound): 72 B
+net growth: 72 B
+amplification: 1.0x written per net byte
+events: truncations 0, replacements 0, same-size rewrites 0
+  hot: demo-tmp/append/task-107.log (at least 72 B written)
+
+verdict: PASS - no rewrite events; estimated 72 B written for 72 B net growth (amplification 1.0x)
+limit: Directory estimate is a lower bound from polling size/mtime/inode; a truncation dip missed between polls undercounts. Use a small --interval-ms, and process watch for exact bytes.
+limit: Same-size rewrites are only counted with --assume-rewrite-on-mtime, because in-place edits look identical in stat data.
+exit: 0
+
+$ node dist/cli.js watch --match writer.mjs demo-tmp --seconds 2 --interval-ms 200 --budget-mb 5
+writebudget watch pid 20997 for 2s
+  pid 20997: wrote 21.0 MB (logical 20.0 MB, cancelled 0 B, 11 samples)
+    cmd: node examples/writer.mjs demo-tmp/writer-output.bin 30 8
+total written: 21.0 MB in 2.0s
+rate: 10.5 MB/s (about 36.80 GB/hour if sustained)
+budget: 5.00 MB
+
+verdict: OVER - wrote 21.0 MB in 2.0s, over the 5.00 MB budget
+limit: write_bytes counts bytes sent to the storage layer, not NAND writes; SSD wear is an inference.
+limit: Buffered writes reach write_bytes only at writeback, and writes to tmpfs never do; a short window can undercount. Logical bytes (wchar) are reported alongside, and a budget verdict is REVIEW, not PASS, when logical writes exceed the budget but write_bytes does not.
+limit: Only the watched pids are measured; child processes spawned later are not included unless matched.
+exit: 1
+

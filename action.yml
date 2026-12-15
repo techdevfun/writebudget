@@ -1,0 +1,70 @@
+name: writebudget
+description: >-
+  Gate CI jobs that run coding agents on disk writes. Scan agent log
+  folders for rewrite-risk files, or watch a directory during the job
+  and fail when estimated writes exceed a budget or a log is truncated
+  and rewritten instead of appended (write amplification).
+author: TECHDEV
+inputs:
+  mode:
+    description: "scan (rewrite-risk inventory) or watch-dir (measure writes for a window)"
+    required: false
+    default: "scan"
+  path:
+    description: Directory to scan or watch
+    required: false
+    default: "."
+  threshold-mb:
+    description: "scan: REVIEW when a log-like file exceeds this many MB"
+    required: false
+    default: "10"
+  seconds:
+    description: "watch-dir: measurement window in seconds"
+    required: false
+    default: "10"
+  budget-mb:
+    description: "watch-dir: fail when estimated writes exceed this many MB (empty = no budget, rewrite events still REVIEW)"
+    required: false
+    default: ""
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@v4
+      with:
+        node-version: 20
+    - name: Build writebudget from source
+      shell: bash
+      working-directory: ${{ github.action_path }}
+      run: |
+        npm ci --ignore-scripts
+        npm run build
+    - name: Run writebudget gate
+      shell: bash
+      env:
+        WB_MODE: ${{ inputs.mode }}
+        WB_PATH: ${{ inputs.path }}
+        WB_THRESHOLD_MB: ${{ inputs.threshold-mb }}
+        WB_SECONDS: ${{ inputs.seconds }}
+        WB_BUDGET_MB: ${{ inputs.budget-mb }}
+      run: |
+        set -eu
+        cli="${{ github.action_path }}/dist/cli.js"
+        case "$WB_MODE" in
+          scan)
+            node "$cli" scan "$WB_PATH" --threshold-mb "$WB_THRESHOLD_MB"
+            ;;
+          watch-dir)
+            if [ -n "$WB_BUDGET_MB" ]; then
+              node "$cli" watch --dir "$WB_PATH" --seconds "$WB_SECONDS" --budget-mb "$WB_BUDGET_MB"
+            else
+              node "$cli" watch --dir "$WB_PATH" --seconds "$WB_SECONDS"
+            fi
+            ;;
+          *)
+            echo "unknown mode: $WB_MODE (expected scan or watch-dir)" >&2
+            exit 64
+            ;;
+        esac
+branding:
+  icon: hard-drive
+  color: orange
