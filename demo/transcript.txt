@@ -8,7 +8,7 @@ writebudget scan (threshold 10.2 KB, 2 files seen)
 
 verdict: REVIEW - 1 log-like file(s) over 10.2 KB; largest is 64.5 KB, which would cost about 0.2 GB/hour if rewritten once per second (hypothetical)
 limit: Scan is a risk inventory: GB/hour is hypothetical (if the file were rewritten once per second). It does not prove any file is being rewritten. Use watch to measure.
-limit: File symlinks are followed and their targets counted (once per inode). Directory symlinks are not followed and broken links cannot be counted; either one makes the verdict REVIEW, never a silent PASS.
+limit: File symlinks are followed and their targets counted (once per inode). Log-likeness is judged by the link name and the target name, so an extensionless link to a large .log still counts as a log. Directory symlinks are not followed and broken links cannot be counted; either one makes the verdict REVIEW, never a silent PASS.
 exit: 1
 
 $ node dist/cli.js watch --dir demo-tmp/rewrite --seconds 3 --interval-ms 25 --budget-mb 5
@@ -17,40 +17,44 @@ files tracked: 1 (119 polls)
 estimated written (lower bound): 12.0 MB
 net growth: 108 B
 amplification: 116515.5x written per net byte
-events: truncations 6, replacements 0, same-size rewrites 0
+events: truncations 6, replacements 0, same-size rewrites 0, ambiguous growth 7
+ambiguous growth: 7 event(s), counted growth 7.00 MB, exposure up to 14.0 MB if each growth was a full rewrite (counted: growth only)
 budget: 5.00 MB
   hot: demo-tmp/rewrite/task-107.log (at least 12.0 MB written)
 
-verdict: OVER - estimated at least 12.0 MB written in 3s, over the 5.00 MB budget (amplification 116515.5x)
+verdict: OVER - estimated at least 12.0 MB written in 3s, over the 5.00 MB budget (amplification 116515.5x); plus ambiguous growth exposure up to 14.0 MB if each growth was a full rewrite
 limit: Directory estimate is a lower bound from polling size/mtime/inode. A fast truncate-rewrite can finish between polls (even at 50 ms) and leave only an mtime change; the dip itself is not guaranteed to be seen. Use a small --interval-ms, and process watch for exact bytes.
 limit: Same-size rewrites are only counted as bytes with --assume-rewrite-on-mtime, because in-place edits look identical in stat data. Without that flag, any same-size rewrite makes the verdict REVIEW, never PASS, budget or not: the tool detected a rewrite it did not count.
+limit: Growth of a file that already has bytes is ambiguous: stat cannot distinguish an append from a truncate-rewrite that also grew (the #1641 shape). Only the growth is counted, but file size per event is tracked as exposure; exposure over the budget (or 10 MB with no budget) is REVIEW, never a clean PASS, so legit appends to large logs under small budgets also REVIEW. --assume-rewrite-on-mtime counts full file size instead and overcounts legit appends.
 limit: File symlinks are followed and their targets counted. Directory symlinks are not followed and broken links cannot be counted; either one makes the verdict REVIEW, never a silent PASS.
 exit: 1
 
-$ node dist/cli.js watch --dir demo-tmp/append --seconds 2 --interval-ms 25
-writebudget watch --dir demo-tmp/append for 2s (poll every 25 ms)
-files tracked: 1 (80 polls)
-estimated written (lower bound): 72 B
-net growth: 72 B
+$ node dist/cli.js watch --dir demo-tmp/append --seconds 1.5 --interval-ms 25
+writebudget watch --dir demo-tmp/append for 1.5s (poll every 25 ms)
+files tracked: 1 (60 polls)
+estimated written (lower bound): 54 B
+net growth: 54 B
 amplification: 1.0x written per net byte
-events: truncations 0, replacements 0, same-size rewrites 0
-  hot: demo-tmp/append/task-107.log (at least 72 B written)
+events: truncations 0, replacements 0, same-size rewrites 0, ambiguous growth 3
+ambiguous growth: 3 event(s), counted growth 54 B, exposure up to 6.00 MB if each growth was a full rewrite (counted: growth only)
+  hot: demo-tmp/append/task-107.log (at least 54 B written)
 
-verdict: PASS - no rewrite events; estimated 72 B written for 72 B net growth (amplification 1.0x)
+verdict: PASS - no rewrite events; estimated 54 B written for 54 B net growth (amplification 1.0x); note 3 ambiguous growth event(s) (append vs rewrite-plus-growth cannot be distinguished by stat) with worst-case exposure 6.00 MB, inside the 10.0 MB no-budget materiality threshold
 limit: Directory estimate is a lower bound from polling size/mtime/inode. A fast truncate-rewrite can finish between polls (even at 50 ms) and leave only an mtime change; the dip itself is not guaranteed to be seen. Use a small --interval-ms, and process watch for exact bytes.
 limit: Same-size rewrites are only counted as bytes with --assume-rewrite-on-mtime, because in-place edits look identical in stat data. Without that flag, any same-size rewrite makes the verdict REVIEW, never PASS, budget or not: the tool detected a rewrite it did not count.
+limit: Growth of a file that already has bytes is ambiguous: stat cannot distinguish an append from a truncate-rewrite that also grew (the #1641 shape). Only the growth is counted, but file size per event is tracked as exposure; exposure over the budget (or 10 MB with no budget) is REVIEW, never a clean PASS, so legit appends to large logs under small budgets also REVIEW. --assume-rewrite-on-mtime counts full file size instead and overcounts legit appends.
 limit: File symlinks are followed and their targets counted. Directory symlinks are not followed and broken links cannot be counted; either one makes the verdict REVIEW, never a silent PASS.
 exit: 0
 
 $ node dist/cli.js watch --match "writer.mjs demo-tmp" --seconds 2 --interval-ms 200 --budget-mb 5
-writebudget watch pid 7744 for 2s
-  pid 7744: wrote 19.9 MB (logical 19.0 MB, cancelled 0 B, 11 samples)
+writebudget watch pid 14109 for 2s
+  pid 14109: wrote 21.0 MB (logical 20.0 MB, cancelled 0 B, 11 samples)
     cmd: node examples/writer.mjs demo-tmp/writer-output.bin 30 8
-total written: 19.9 MB in 2.0s
-rate: 9.96 MB/s (about 35.03 GB/hour if sustained)
+total written: 21.0 MB in 2.0s
+rate: 10.5 MB/s (about 36.90 GB/hour if sustained)
 budget: 5.00 MB
 
-verdict: OVER - wrote 19.9 MB in 2.0s, over the 5.00 MB budget
+verdict: OVER - wrote 21.0 MB in 2.0s, over the 5.00 MB budget
 limit: write_bytes counts bytes sent to the storage layer, not NAND writes; SSD wear is an inference.
 limit: Buffered writes reach write_bytes only at writeback, and writes to tmpfs never do; a short window can undercount. Logical bytes (wchar) are reported alongside. The verdict is REVIEW, not PASS, when logical writes exceed the budget but write_bytes does not, and also with no budget when logical writes materially exceed write_bytes (over 1 MB more and more than double), because a clean PASS would hide writes this tool cannot place.
 limit: Only the watched pids are measured; child processes spawned later are not included unless matched.

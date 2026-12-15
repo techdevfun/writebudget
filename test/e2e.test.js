@@ -128,12 +128,16 @@ test("watch --dir on append simulator stays near amplification 1", async () => {
   );
   try {
     await new Promise((resolve) => setTimeout(resolve, 700));
+    // Short window on purpose: the 2 MB log appends every 500 ms, so
+    // ambiguous-growth exposure stays under the 10 MB no-budget
+    // materiality threshold and the healthy append PASSes (qualified
+    // with the exposure it cannot rule out).
     const { status, json } = runCliJson([
       "watch",
       "--dir",
       dir,
       "--seconds",
-      "2",
+      "1.2",
       "--interval-ms",
       "25",
     ]);
@@ -141,6 +145,10 @@ test("watch --dir on append simulator stays near amplification 1", async () => {
     assert.equal(status, 0);
     assert.equal(json.truncations, 0);
     assert.ok(json.amplification < 2, `amplification=${json.amplification}`);
+    assert.ok(
+      json.ambiguousGrowthExposureBytes < 10 * 1024 * 1024,
+      `exposure=${json.ambiguousGrowthExposureBytes}`,
+    );
   } finally {
     sim.kill();
   }
@@ -427,3 +435,157 @@ test(
     }
   },
 );
+
+// Growing truncate-rewrite: the log is rewritten in full every 200 ms
+// and grows by 100 B each time (the issue #1641 shape). About 20 MB
+// is written in 2 s against a 5 MB budget; growth counted as append
+// only would PASS, so the ambiguous-growth exposure must gate it.
+function spawnGrowingRewriter(file, sizeMb = 2, everyMs = 200) {
+  const code = `
+    const fs = require("node:fs");
+    const file = process.argv[1];
+    let size = ${sizeMb} * 1024 * 1024;
+    setInterval(() => {
+      size += 100;
+      fs.writeFileSync(file, Buffer.alloc(size, "x"));
+    }, ${everyMs});
+  `;
+  return spawn(process.execPath, ["-e", code, file], { stdio: "ignore" });
+}
+
+function spawnAppender(file, everyMs = 200) {
+  const code = `
+    const fs = require("node:fs");
+    const file = process.argv[1];
+    setInterval(() => fs.appendFileSync(file, "y".repeat(100)), ${everyMs});
+  `;
+  return spawn(process.execPath, ["-e", code, file], { stdio: "ignore" });
+}
+
+test("watch --dir budget: growing truncate-rewrite is REVIEW, never PASS", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "wb-growing-"));
+  const log = join(dir, "task.log");
+  writeFileSync(log, Buffer.alloc(2 * 1024 * 1024, "x"));
+  const child = spawnGrowingRewriter(log);
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    const { status, json } = runCliJson([
+      "watch",
+      "--dir",
+      dir,
+      "--seconds",
+      "2",
+      "--interval-ms",
+      "50",
+      "--budget-mb",
+      "5",
+    ]);
+    assert.equal(json.verdict, "REVIEW", JSON.stringify(json));
+    assert.equal(status, 1);
+    assert.ok(json.ambiguousGrowthEvents >= 3, JSON.stringify(json));
+    assert.ok(
+      json.ambiguousGrowthExposureBytes > 5 * 1024 * 1024,
+      JSON.stringify(json),
+    );
+    assert.match(json.reason, /ambiguous growth/);
+  } finally {
+    child.kill();
+  }
+});
+
+test("watch --dir budget + assume-rewrite-on-mtime: growing rewrite is OVER", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "wb-growing-assume-"));
+  const log = join(dir, "task.log");
+  writeFileSync(log, Buffer.alloc(2 * 1024 * 1024, "x"));
+  const child = spawnGrowingRewriter(log);
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    const { status, json } = runCliJson([
+      "watch",
+      "--dir",
+      dir,
+      "--seconds",
+      "2",
+      "--interval-ms",
+      "50",
+      "--budget-mb",
+      "5",
+      "--assume-rewrite-on-mtime",
+    ]);
+    assert.equal(json.verdict, "OVER", JSON.stringify(json));
+    assert.equal(status, 1);
+    assert.ok(json.estimatedWrittenBytes > 5 * 1024 * 1024);
+  } finally {
+    child.kill();
+  }
+});
+
+test("watch --dir budget: legit append to a small file still PASSes", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "wb-append-small-"));
+  const log = join(dir, "task.log");
+  writeFileSync(log, "x".repeat(10000));
+  const child = spawnAppender(log);
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    const { status, json } = runCliJson([
+      "watch",
+      "--dir",
+      dir,
+      "--seconds",
+      "2",
+      "--interval-ms",
+      "50",
+      "--budget-mb",
+      "5",
+    ]);
+    assert.equal(json.verdict, "PASS", JSON.stringify(json));
+    assert.equal(status, 0);
+    assert.ok(json.ambiguousGrowthExposureBytes < 5 * 1024 * 1024);
+  } finally {
+    child.kill();
+  }
+});
+
+test("watch --dir budget: legit append to a large log REVIEWs (twin case)", async () => {
+  // Same stat trace as the growing rewrite: the tool cannot prove
+  // these growths were appends, so exposure over budget is REVIEW.
+  // This trade-off is disclosed in the README, not hidden.
+  const dir = mkdtempSync(join(tmpdir(), "wb-append-large-"));
+  const log = join(dir, "task.log");
+  writeFileSync(log, Buffer.alloc(2 * 1024 * 1024, "x"));
+  const child = spawnAppender(log);
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    const { status, json } = runCliJson([
+      "watch",
+      "--dir",
+      dir,
+      "--seconds",
+      "2",
+      "--interval-ms",
+      "50",
+      "--budget-mb",
+      "5",
+    ]);
+    assert.equal(json.verdict, "REVIEW", JSON.stringify(json));
+    assert.equal(status, 1);
+    assert.ok(json.ambiguousGrowthExposureBytes > 5 * 1024 * 1024);
+    assert.match(json.reason, /cannot distinguish an append/);
+  } finally {
+    child.kill();
+  }
+});
+
+test("scan: extensionless symlink to a large .log is REVIEW", () => {
+  const outside = mkdtempSync(join(tmpdir(), "wb-outside-"));
+  const dir = mkdtempSync(join(tmpdir(), "wb-links-"));
+  writeFileSync(join(outside, "real.log"), Buffer.alloc(2 * 1024 * 1024, "x"));
+  symlinkSync(join(outside, "real.log"), join(dir, "current"));
+  const { status, json } = runCliJson(["scan", dir, "--threshold-mb", "0.01"]);
+  assert.equal(json.verdict, "REVIEW", JSON.stringify(json));
+  assert.equal(status, 1);
+  assert.equal(json.symlinksFollowed, 1);
+  const file = json.files.find((f) => f.path.endsWith("current"));
+  assert.equal(file.logLike, true);
+  assert.equal(file.overThreshold, true);
+});

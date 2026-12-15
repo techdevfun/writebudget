@@ -16,7 +16,13 @@ import {
   MB,
   GB,
 } from "../dist/core.js";
-import { mkdtempSync, writeFileSync, mkdirSync, symlinkSync } from "node:fs";
+import {
+  mkdtempSync,
+  writeFileSync,
+  appendFileSync,
+  mkdirSync,
+  symlinkSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -354,4 +360,115 @@ test("capped inventory: snapshot, watchDir and scan all degrade", async () => {
   });
   assert.equal(scanned.verdict, "REVIEW");
   assert.match(scanned.reason, /capped at 1 files/);
+});
+
+test("diffSnapshots: growth on an existing file is ambiguous exposure", () => {
+  // The issue #1641 shape: a 2 MB log grows by 100 B. That is either
+  // an append (100 B written) or a full truncate-rewrite (2 MB
+  // written); stat data cannot tell them apart.
+  const prev = new Map([["a.log", state(2 * MB, 1, 7)]]);
+  const curr = new Map([["a.log", state(2 * MB + 100, 2, 7)]]);
+  const off = diffSnapshots(prev, curr, false);
+  assert.equal(off.ambiguousGrowthEvents, 1);
+  assert.equal(off.ambiguousGrowthBytes, 100);
+  assert.equal(off.ambiguousGrowthExposureBytes, 2 * MB + 100);
+  assert.equal(off.estimatedWrittenBytes, 100);
+  assert.equal(off.sameSizeRewrites, 0);
+  const on = diffSnapshots(prev, curr, true);
+  assert.equal(on.ambiguousGrowthEvents, 1);
+  assert.equal(on.ambiguousGrowthExposureBytes, 2 * MB + 100);
+  // With the opt-in flag the event counts at full file size.
+  assert.equal(on.estimatedWrittenBytes, 2 * MB + 100);
+});
+
+test("diffSnapshots: growth from empty is not ambiguous", () => {
+  const prev = new Map([["a.log", state(0, 1, 7)]]);
+  const curr = new Map([["a.log", state(2 * MB, 2, 7)]]);
+  const diff = diffSnapshots(prev, curr, false);
+  assert.equal(diff.ambiguousGrowthEvents, 0);
+  assert.equal(diff.ambiguousGrowthExposureBytes, 0);
+  assert.equal(diff.estimatedWrittenBytes, 2 * MB);
+});
+
+test("diffSnapshots: small-file growth exposure stays small", () => {
+  const prev = new Map([["a.log", state(1000, 1, 7)]]);
+  const curr = new Map([["a.log", state(1100, 2, 7)]]);
+  const diff = diffSnapshots(prev, curr, false);
+  assert.equal(diff.ambiguousGrowthEvents, 1);
+  assert.equal(diff.ambiguousGrowthExposureBytes, 1100);
+  assert.equal(diff.estimatedWrittenBytes, 100);
+});
+
+test("scanDirs: extensionless symlink to a large .log is REVIEW", () => {
+  const outside = mkdtempSync(join(tmpdir(), "wb-outside-"));
+  const dir = mkdtempSync(join(tmpdir(), "wb-links-"));
+  writeFileSync(join(outside, "real.log"), "x".repeat(2 * MB));
+  symlinkSync(join(outside, "real.log"), join(dir, "current"));
+  const result = scanDirs([dir], {
+    thresholdMb: 0.01,
+    top: 20,
+    explicit: true,
+  });
+  assert.equal(result.verdict, "REVIEW");
+  assert.equal(result.symlinksFollowed, 1);
+  const file = result.files.find((f) => f.path.endsWith("current"));
+  assert.equal(file.logLike, true);
+  assert.equal(file.overThreshold, true);
+});
+
+test("watchDir: ambiguous growth over budget is REVIEW, small append PASSes", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "wb-ambig-"));
+  const log = join(dir, "task.log");
+  writeFileSync(log, Buffer.alloc(2 * MB, "x"));
+  const timer = setInterval(() => appendFileSync(log, "y".repeat(100)), 100);
+  try {
+    const result = await watchDir(dir, {
+      seconds: 1.2,
+      intervalMs: 25,
+      budgetMb: 5,
+    });
+    // Even a legit append twin REVIEWs here: exposure (about 2 MB per
+    // growth event) exceeds the 5 MB budget and stat cannot prove
+    // these were appends, not full rewrites.
+    assert.equal(result.verdict, "REVIEW", JSON.stringify(result));
+    assert.ok(result.ambiguousGrowthEvents >= 3);
+    assert.ok(result.ambiguousGrowthExposureBytes > 5 * MB);
+    assert.match(result.reason, /ambiguous growth/);
+    assert.match(result.reason, /cannot distinguish an append/);
+  } finally {
+    clearInterval(timer);
+  }
+  const smallDir = mkdtempSync(join(tmpdir(), "wb-ambig-small-"));
+  const smallLog = join(smallDir, "task.log");
+  writeFileSync(smallLog, "x".repeat(10000));
+  const smallTimer = setInterval(
+    () => appendFileSync(smallLog, "y".repeat(100)),
+    100,
+  );
+  try {
+    const small = await watchDir(smallDir, {
+      seconds: 1.2,
+      intervalMs: 25,
+      budgetMb: 5,
+    });
+    assert.equal(small.verdict, "PASS", JSON.stringify(small));
+    assert.ok(small.ambiguousGrowthExposureBytes < 5 * MB);
+  } finally {
+    clearInterval(smallTimer);
+  }
+});
+
+test("watchDir: ambiguous growth over 10 MB with no budget is REVIEW", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "wb-ambig-nobudget-"));
+  const log = join(dir, "task.log");
+  writeFileSync(log, Buffer.alloc(2 * MB, "x"));
+  const timer = setInterval(() => appendFileSync(log, "y".repeat(100)), 100);
+  try {
+    const result = await watchDir(dir, { seconds: 1.2, intervalMs: 25 });
+    assert.equal(result.verdict, "REVIEW", JSON.stringify(result));
+    assert.ok(result.ambiguousGrowthExposureBytes > 10 * MB);
+    assert.match(result.reason, /no-budget materiality threshold/);
+  } finally {
+    clearInterval(timer);
+  }
 });

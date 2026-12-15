@@ -23,7 +23,7 @@ inputs:
     required: false
     default: "10"
   budget-mb:
-    description: "watch-dir: fail when estimated writes exceed this many MB (empty = no budget, rewrite events still REVIEW)"
+    description: "watch-dir: fail when estimated writes or ambiguous-growth exposure exceed this many MB (empty = no budget, rewrite events and exposure over 10 MB still REVIEW)"
     required: false
     default: ""
 runs:

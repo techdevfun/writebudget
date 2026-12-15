@@ -52,7 +52,10 @@ files and what each would cost **if** rewritten once per second. That
 GB/hour figure is a labelled hypothetical: scan does not prove any
 file is being rewritten. A log-like file over `--threshold-mb`
 (default 10) is a REVIEW. File symlinks are followed, so a large
-log behind a symlink is inventoried, not invisible.
+log behind a symlink is inventoried, not invisible; log-likeness is
+judged by the link name and the target name, so an extensionless
+link such as `current` pointing at a large `real.log` still counts
+as a log.
 
     node dist/cli.js scan ~/.gemini --threshold-mb 5 --json
 
@@ -78,12 +81,20 @@ bytes written per net byte of growth. An append-only log sits near
 has a real blind spot, stated plainly: a fast truncate-rewrite can
 finish between polls (even at 50 ms) so the truncation dip is never
 seen and only an mtime change remains. That is why a detected
-same-size rewrite is never a PASS (see Verdicts below).
+same-size rewrite is never a PASS (see Verdicts below). The growing
+variant is harder: the #1641 log was rewritten in full while growing
+by a few bytes, so between polls it simply looks like a file that
+grew slightly, and stat data cannot distinguish that from a legit
+append. Growth of a file that already has bytes is therefore tracked
+as ambiguous, with the file size at each such event as exposure; when
+cumulative exposure exceeds the budget the verdict is REVIEW, never a
+clean PASS (see Verdicts below).
 `--assume-rewrite-on-mtime` additionally counts same-size mtime
-changes as full rewrites; it is opt-in because a one-byte in-place
-edit looks identical in stat data and would overcount. File
-symlinks are followed and their targets counted, so a log reached
-through a symlink is measured, not skipped.
+changes and ambiguous growth events as full rewrites; it is opt-in
+because a one-byte in-place edit and a legit append look identical in
+stat data and would overcount. File symlinks are followed and their
+targets counted, so a log reached through a symlink is measured, not
+skipped.
 
 ## Verdicts and exit codes
 
@@ -91,7 +102,7 @@ through a symlink is measured, not skipped.
 | --- | --- | --- |
 | PASS | Inside budget, or no rewrite events, or no log over threshold | 0 |
 | OVER | Measured/estimated writes exceed `--budget-mb` | 1 |
-| REVIEW | Rewrite events (including same-size rewrites whose bytes were not counted, budget or not), logical writes far beyond `write_bytes`, unfollowed symlinks, incomplete measurement, or a log over threshold | 1 |
+| REVIEW | Rewrite events (including same-size rewrites whose bytes were not counted, budget or not, and ambiguous growth whose worst-case exposure exceeds the budget), logical writes far beyond `write_bytes`, unfollowed symlinks, incomplete measurement, or a log over threshold | 1 |
 | UNKNOWN | Could not measure (dead pid, permission, unsupported platform, missing dir) | 2 |
 | usage error | Bad flags | 64 |
 
@@ -119,6 +130,29 @@ events (exposure, not a byte count). Re-run with
 `--assume-rewrite-on-mtime` to count each as a full rewrite, or use
 process watch for exact bytes.
 
+Ambiguous growth has the matching rule. When a file that already has
+bytes grows, only the growth is counted, but the file size at that
+event is tracked as exposure: if the growth was really a full
+truncate-rewrite that also grew (the #1641 shape), the file size is
+what was written, and stat data cannot distinguish that from an
+append. When cumulative exposure exceeds `--budget-mb`, the verdict
+is REVIEW, never PASS, however small the counted estimate is; the
+output names the event count, the counted growth, and the exposure.
+With no budget, the threshold is a 10 MB materiality default (the
+same scale as the default scan threshold); under the threshold the
+PASS is qualified with the exposure it cannot rule out, and the JSON
+always carries `ambiguousGrowthEvents`, `ambiguousGrowthBytes` and
+`ambiguousGrowthExposureBytes`. The trade-off is real and stated, not
+hidden: a legit append to a large log under a small budget also
+REVIEWs, because the tool cannot prove it was an append. Appends to
+small files PASS normally (their exposure is small), and a generous
+budget PASSes with the exposure named. Re-run with
+`--assume-rewrite-on-mtime` to count each ambiguous growth event at
+full file size instead (OVER when that exceeds the budget; it
+overcounts legit appends), or use process watch for exact bytes.
+Exposure is an upper bound, not a byte count, and can overstate when
+polls catch a rewrite mid-flight.
+
 File symlinks are followed and their targets counted in both watch
 and scan (once per inode, so a file plus a link to it is not double
 counted). Directory symlinks are not followed (cycle risk) and
@@ -129,8 +163,8 @@ output and makes the verdict REVIEW, never a silent PASS.
 
 Gate CI jobs that run agents. Scan mode inventories rewrite-risk
 logs; watch-dir mode measures a directory for a window and fails on
-budget or rewrite events. Pin a released tag (the examples use
-`v0.1.0`).
+budget, rewrite events, or ambiguous-growth exposure over the budget.
+Pin a released tag (the examples use `v0.1.0`).
 
     - uses: techdevfun/writebudget@v0.1.0
       with:
@@ -160,9 +194,15 @@ budget or rewrite events. Pin a released tag (the examples use
 - Directory estimates are a lower bound from polling. A fast
   truncate-rewrite can finish between polls, even at the default
   50 ms, leaving only an mtime change; those detected-but-uncounted
-  rewrites are REVIEW, never PASS. Use a small `--interval-ms` and
-  process watch for exact bytes.
-- File symlinks are followed and counted. Directory symlinks are
+  rewrites are REVIEW, never PASS. A rewrite that also grows leaves
+  only a small size increase, indistinguishable from an append by
+  stat data; that ambiguous growth is REVIEW once its worst-case
+  exposure (file size per growth event, summed) exceeds the budget,
+  or 10 MB with no budget, which also REVIEWs legit appends to large
+  logs under small budgets. Use a small `--interval-ms` and process
+  watch for exact bytes.
+- File symlinks are followed and counted, and scan judges
+  log-likeness by link name and target name. Directory symlinks are
   not followed and broken links cannot be counted; both degrade the
   verdict to REVIEW with the count in the output.
 - Scan GB/hour is hypothetical. It ranks risk; `watch` measures.

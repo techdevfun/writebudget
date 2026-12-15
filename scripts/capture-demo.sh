@@ -43,7 +43,9 @@ kill "$sim_pid" 2>/dev/null
 node examples/append-simulator.mjs "$tmp/append" 9 2 >/dev/null 2>&1 &
 sim_pid=$!
 sleep 1
-run watch --dir "$tmp/append" --seconds 2 --interval-ms 25
+# Short append window: ambiguous-growth exposure stays under the
+# 10 MB no-budget threshold, so the healthy append PASSes qualified.
+run watch --dir "$tmp/append" --seconds 1.5 --interval-ms 25
 kill "$sim_pid" 2>/dev/null
 node examples/writer.mjs "$tmp/writer-output.bin" 30 8 >/dev/null 2>&1 &
 writer_pid=$!

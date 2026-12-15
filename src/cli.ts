@@ -38,13 +38,16 @@ Usage:
 
 Defaults: watch --seconds 10; process --interval-ms 500; dir
 --interval-ms 50 (a fast truncate-rewrite can still finish between
-polls; detected same-size rewrites are REVIEW, never PASS); scan with no
-dir checks ~/.gemini, ~/.claude, ~/.codex, ~/.cursor (those present),
---threshold-mb 10, --top 20.
+polls; detected same-size rewrites are REVIEW, never PASS, and growth
+of an existing file is ambiguous - append vs rewrite-plus-growth -
+so exposure over the budget, or over 10 MB with no budget, is also
+REVIEW); scan with no dir checks ~/.gemini, ~/.claude, ~/.codex,
+~/.cursor (those present), --threshold-mb 10, --top 20.
 
 Verdicts: PASS inside budget / no rewrite events / no log over
 threshold. OVER budget exceeded. REVIEW rewrite events (including
-same-size rewrites whose bytes were not counted, budget or not),
+same-size rewrites whose bytes were not counted, budget or not, and
+ambiguous growth whose worst-case exposure exceeds the budget),
 logical writes far beyond write_bytes, unfollowed symlinks,
 incomplete measurement, or a log over threshold. UNKNOWN could not
 measure (never a silent PASS).
@@ -196,8 +199,16 @@ async function runWatch(args: string[]): Promise<number> {
         `amplification: ${result.amplification.toFixed(1)}x written per net byte`,
       );
       console.log(
-        `events: truncations ${result.truncations}, replacements ${result.replacements}, same-size rewrites ${result.sameSizeRewrites}`,
+        `events: truncations ${result.truncations}, replacements ${result.replacements}, same-size rewrites ${result.sameSizeRewrites}, ambiguous growth ${result.ambiguousGrowthEvents}`,
       );
+      if (result.ambiguousGrowthEvents > 0) {
+        console.log(
+          `ambiguous growth: ${result.ambiguousGrowthEvents} event(s), counted growth ` +
+            `${formatBytes(result.ambiguousGrowthBytes)}, exposure up to ` +
+            `${formatBytes(result.ambiguousGrowthExposureBytes)} if each growth was a full rewrite ` +
+            `(counted: ${flags.switches.has("assume-rewrite-on-mtime") ? "full file size per event" : "growth only"})`,
+        );
+      }
       if (result.uncountedSameSizeRewrites > 0) {
         console.log(
           `uncounted same-size rewrites: ${result.uncountedSameSizeRewrites} ` +
