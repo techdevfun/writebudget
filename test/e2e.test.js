@@ -462,7 +462,7 @@ function spawnAppender(file, everyMs = 200) {
   return spawn(process.execPath, ["-e", code, file], { stdio: "ignore" });
 }
 
-test("watch --dir budget: growing truncate-rewrite is REVIEW, never PASS", async () => {
+test("watch --dir budget: growing truncate-rewrite is REVIEW or OVER, never PASS", async () => {
   const dir = mkdtempSync(join(tmpdir(), "wb-growing-"));
   const log = join(dir, "task.log");
   writeFileSync(log, Buffer.alloc(2 * 1024 * 1024, "x"));
@@ -480,7 +480,13 @@ test("watch --dir budget: growing truncate-rewrite is REVIEW, never PASS", async
       "--budget-mb",
       "5",
     ]);
-    assert.equal(json.verdict, "REVIEW", JSON.stringify(json));
+    // REVIEW when only ambiguous growth is seen; OVER when polls
+    // also catch truncation dips and the counted estimate itself
+    // exceeds the budget. Either gates; PASS would be the failure.
+    assert.ok(
+      json.verdict === "REVIEW" || json.verdict === "OVER",
+      JSON.stringify(json),
+    );
     assert.equal(status, 1);
     assert.ok(json.ambiguousGrowthEvents >= 3, JSON.stringify(json));
     assert.ok(
